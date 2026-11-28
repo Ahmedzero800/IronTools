@@ -1693,6 +1693,7 @@ class ClashWindow(object):
         Grid.SetColumn(content, 1)
         g.Children.Add(content)
         self.f("ViewRows").Children.Add(g)
+        return g
 
     def _picks(self, key, values, group):
         wp = WrapPanel()
@@ -1787,36 +1788,79 @@ class ClashWindow(object):
         sub.TextWrapping = TextWrapping.Wrap
         sub.Margin = Thickness(0, 0, 0, 10)
         self.f("ViewRows").Children.Add(sub)
-        self._row(u"Visual style", self._picks("style", [u"Wireframe", u"Hidden line", u"Shaded",
-                                                          u"Consistent colors", u"Realistic"], u"vs_style"))
-        self._row(u"Detail level", self._picks("detail", [u"Coarse", u"Medium", u"Fine"], u"vs_detail"))
+        vs = self.view_settings
+
+        # --- what controls the view: IronTools settings or the user's own 3D view template ---
+        mode_panel = WrapPanel()
+        for val, label in ((u"settings", u"IronTools settings"), (u"template", u"My 3D view template")):
+            rb = RadioButton()
+            rb.Style = self.win.FindResource("Pick")
+            rb.GroupName = u"vs_mode"
+            rb.Content = label
+            rb.IsChecked = (vs.get("mode", u"settings") == val)
+            rb.Checked += (lambda v: lambda s, a: self._set_vs_mode(v))(val)
+            mode_panel.Children.Add(rb)
+        self._row(u"Display controlled by", mode_panel)
+
+        tpls = cm.list_3d_templates(self.doc)
+        if tpls:
+            cb = System.Windows.Controls.ComboBox()
+            cb.Style = self.win.FindResource("Combo")
+            cb.Width = 320
+            cb.HorizontalAlignment = HorizontalAlignment.Left
+            cur = vs.get("template") if vs.get("template") in tpls else tpls[0]
+            vs["template"] = cur
+            _fill_combo(cb, tpls, cur)
+            cb.SelectionChanged += lambda s, a: vs.__setitem__("template", _combo_val(s) or u"")
+            tpl_ctrl = cb
+        else:
+            tpl_ctrl = _tb(u"No 3D view templates in this project yet. Make one in Revit "
+                           u"(View > View Templates > Manage), then reopen Clash Manager.", ORANGE, 12.5, trim=False)
+            tpl_ctrl.TextWrapping = TextWrapping.Wrap
+        self.tpl_row = self._row(u"3D view template", tpl_ctrl,
+                                 u"it decides what shows: levels, scope boxes, categories, filters, links, style. "
+                                 u"Keep Generic Models visible in it: the A / B colours are drawn there.")
+
+        # --- always used, in both modes ---
         self._row(u"Element A colour", self._color_picks("color_a", u"vs_ca"), u"left side")
         self._row(u"Element B colour", self._color_picks("color_b", u"vs_cb"), u"right side")
         self._row(u"Section box margin", self._num_field("margin_mm", u"mm around the clash"))
-        self._row(u"Everything else", self._toggle("halftone", u"Halftone"))
-        self._row(u"Transparency", self._num_field("transparency", u"% for everything else (0 = solid)"))
-        self._row(u"Show other elements", self._toggle("show_others", u"On (off = only the clashing pair)"))
         self._row(u"Zoom to the clash", self._toggle("zoom", u"Zoom the view onto the section box"))
+
+        # --- IronTools settings (not used when the template is in charge) ---
+        head = _tb(u"IronTools settings", WHITE, 14, True, trim=False)
+        head.Margin = Thickness(0, 14, 0, 2)
+        self.f("ViewRows").Children.Add(head)
+        rows = [head]
+        rows.append(self._row(u"Visual style", self._picks("style", [u"Wireframe", u"Hidden line", u"Shaded",
+                                                                      u"Consistent colors", u"Realistic"], u"vs_style")))
+        rows.append(self._row(u"Detail level", self._picks("detail", [u"Coarse", u"Medium", u"Fine"], u"vs_detail")))
+        rows.append(self._row(u"Everything else", self._toggle("halftone", u"Halftone")))
+        rows.append(self._row(u"Transparency", self._num_field("transparency", u"% for everything else (0 = solid)")))
+        rows.append(self._row(u"Show other elements", self._toggle("show_others", u"On (off = only the clashing pair)")))
         links = sorted(set(m.name for m in self.models if m.is_link))
         if links:
-            self._row(u"Hide these links", self._check_list("hide_links", [(n, n) for n in links]))
+            rows.append(self._row(u"Hide these links", self._check_list("hide_links", [(n, n) for n in links])))
         cats = {}
         for mk, (cs, _s) in self.scans.items():
             for ci, info in cs.items():
                 cats[ci] = info["name"]
         gm = int(cm.DB.BuiltInCategory.OST_GenericModel)
         items = sorted([(ci, n) for ci, n in cats.items() if ci != gm], key=lambda x: x[1])
-        self._row(u"Hide categories", self._check_list("hide_cats", items))
-        tpls = sorted(v.Name for v in cm.DB.FilteredElementCollector(self.doc).OfClass(cm.DB.View3D) if v.IsTemplate)
-        if tpls:
-            cb = System.Windows.Controls.ComboBox()
-            cb.Style = self.win.FindResource("Combo")
-            cb.Width = 300
-            cb.HorizontalAlignment = HorizontalAlignment.Left
-            _fill_combo(cb, [u"(none)"] + tpls, self.view_settings.get("template") or u"(none)")
-            cb.SelectionChanged += lambda s, a: self.view_settings.__setitem__(
-                "template", u"" if _combo_val(s) == u"(none)" else _combo_val(s))
-            self._row(u"Start from template", cb, u"its settings first, then the ones above")
+        rows.append(self._row(u"Hide categories", self._check_list("hide_cats", items)))
+        self.settings_rows = rows
+        self._set_vs_mode(vs.get("mode", u"settings"))
+
+    def _set_vs_mode(self, mode):
+        """Dim the part of the tab that is not in charge."""
+        self.view_settings["mode"] = mode
+        tpl = mode == u"template"
+        for r in getattr(self, "settings_rows", []):
+            r.IsEnabled = not tpl
+            r.Opacity = 0.35 if tpl else 1.0
+        if getattr(self, "tpl_row", None) is not None:
+            self.tpl_row.IsEnabled = tpl
+            self.tpl_row.Opacity = 1.0 if tpl else 0.35
 
     def _vs_save(self):
         try:

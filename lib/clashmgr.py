@@ -882,7 +882,7 @@ class Store(object):
 VIEW_DEFAULTS = {
     "style": u"Shaded", "detail": u"Fine", "margin_mm": 1500, "color_a": u"#22C55E", "color_b": u"#F04461",
     "halftone": True, "transparency": 70, "hide_links": [], "hide_cats": [], "zoom": True,
-    "template": u"", "show_others": True,
+    "template": u"", "show_others": True, "mode": u"settings",
 }
 
 
@@ -962,22 +962,65 @@ def clash_view(doc, create=True):
 _applied = {}
 
 
+def list_3d_templates(doc):
+    """Names of the 3D view templates in the project."""
+    out = []
+    for v in DB.FilteredElementCollector(doc).OfClass(DB.View3D):
+        if v.IsTemplate:
+            out.append(v.Name)
+    return sorted(out)
+
+
+def find_3d_template(doc, name):
+    if not name:
+        return None
+    for v in DB.FilteredElementCollector(doc).OfClass(DB.View3D):
+        if v.IsTemplate and v.Name == name:
+            return v
+    return None
+
+
+def _reset_view(doc, view):
+    """Remove the overrides IronTools settings put on the view, so the template decides alone."""
+    view.ViewTemplateId = DB.ElementId.InvalidElementId
+    clean = DB.OverrideGraphicSettings()
+    for c in doc.Settings.Categories:
+        try:
+            if c.CategoryType != DB.CategoryType.Model:
+                continue
+            view.SetCategoryOverrides(c.Id, clean)
+            if view.CanCategoryBeHidden(c.Id):
+                view.SetCategoryHidden(c.Id, False)
+        except Exception:
+            pass
+    try:
+        view.AreAnnotationCategoriesHidden = False
+    except Exception:
+        pass
+    ids = List[DB.ElementId]([li.Id for li in DB.FilteredElementCollector(doc).OfClass(DB.RevitLinkInstance)])
+    try:
+        if ids.Count:
+            view.UnhideElements(ids)
+    except Exception:
+        pass
+
+
 def apply_view_settings(doc, view, vs, force=False):
     """Visual style, detail, links, hidden categories and the dimming of everything else.
     Call inside a transaction."""
     sig = dumps(vs, sort_keys=True)
     if not force and _applied.get(iid(view.Id)) == sig:
         return
-    tpl = vs.get("template") or u""
+    # mode 'template': the user's own 3D view template controls everything it is set to control
+    # (levels, scope boxes, categories, filters, links, style...). Only the A / B colours,
+    # the section box and the zoom stay with IronTools.
+    tpl = find_3d_template(doc, vs.get("template")) if vs.get("mode") == u"template" else None
+    if tpl is not None:
+        _reset_view(doc, view)
+        view.ViewTemplateId = tpl.Id
+        _applied[iid(view.Id)] = sig
+        return
     view.ViewTemplateId = DB.ElementId.InvalidElementId
-    if tpl:
-        for t in DB.FilteredElementCollector(doc).OfClass(DB.View3D):
-            if t.IsTemplate and t.Name == tpl:
-                try:
-                    view.ApplyViewTemplateParameters(t)
-                except Exception:
-                    pass
-                break
     try:
         view.DisplayStyle = _STYLES.get(vs.get("style"), DB.DisplayStyle.Shading)
     except Exception:
