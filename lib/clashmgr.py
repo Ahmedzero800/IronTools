@@ -1116,6 +1116,38 @@ def show_clash(uidoc, rec, vs, reverse=False):
     return view, box
 
 
+def crop_to_box(doc, view, box, on=True):
+    """Crop the 3D view tightly around the section box (so a picture is framed on the clash),
+    or switch the crop off again. Opens its own transaction."""
+    t = DB.Transaction(doc, "IronTools: frame clash picture")
+    t.Start()
+    try:
+        if on:
+            cb = view.CropBox
+            inv = cb.Transform.Inverse
+            pts = []
+            for x in (box.Min.X, box.Max.X):
+                for y in (box.Min.Y, box.Max.Y):
+                    for z in (box.Min.Z, box.Max.Z):
+                        pts.append(inv.OfPoint(DB.XYZ(x, y, z)))
+            lo_x, hi_x = min(p.X for p in pts), max(p.X for p in pts)
+            lo_y, hi_y = min(p.Y for p in pts), max(p.Y for p in pts)
+            pad = 0.04 * max(hi_x - lo_x, hi_y - lo_y)
+            nb = DB.BoundingBoxXYZ()
+            nb.Transform = cb.Transform
+            nb.Min = DB.XYZ(lo_x - pad, lo_y - pad, cb.Min.Z)
+            nb.Max = DB.XYZ(hi_x + pad, hi_y + pad, cb.Max.Z)
+            view.CropBoxActive = True
+            view.CropBox = nb
+            view.CropBoxVisible = False
+        else:
+            view.CropBoxActive = False
+        t.Commit()
+    except Exception:
+        if t.HasStarted() and not t.HasEnded():
+            t.RollBack()
+
+
 def zoom_to(uidoc, view, box):
     for uv in uidoc.GetOpenUIViews():
         if uv.ViewId == view.Id:

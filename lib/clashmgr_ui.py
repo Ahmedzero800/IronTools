@@ -1647,11 +1647,15 @@ class ClashWindow(object):
                 self._progress(i, len(rows), u"Picture {} of {}  ({})".format(i + 1, len(rows), rec["id"]))
                 try:
                     view, box = cm.show_clash(ud, rec, vs, rev)
+                    cm.crop_to_box(self.doc, view, box)
                     p = cm.export_view_image(self.doc, view, folder, rec["id"])
                     if p:
                         imgs[rec["id"]] = p
                 except Exception:
                     pass
+            v = cm.clash_view(self.doc, create=False)
+            if v is not None:
+                cm.crop_to_box(self.doc, v, None, on=False)
             t = cm.DB.Transaction(self.doc, "IronTools: clear clash highlights")
             t.Start()
             cm.clear_highlights(self.doc)
