@@ -8,7 +8,7 @@
   merge_run(test, found, partial)   Navisworks-style tracking: New / Active / Resolved between runs
   Store                             all tests + results, saved INSIDE the Revit model
   load_view_settings / save_...     the 3D view settings (saved per user, kept until changed)
-  show_clash(...)                   the 'IronTools - Clash' 3D view: section box + A / B colours
+  show_clash(...)                   the 'IronTools - Clash Viewer' 3D view: section box + A / B colours
   select_side(...)                  select element A or B (also inside links)
   export_excel / export_html / export_nwxml   reports
 
@@ -29,7 +29,8 @@ FT_MM = 304.8
 STATUSES = [u"New", u"Active", u"Reviewed", u"Approved", u"Resolved"]
 APP_ID = u"IronTools"
 APP_DATA = u"ClashHighlight"
-VIEW_NAME = u"IronTools - Clash"
+VIEW_NAME = u"IronTools - Clash Viewer"
+_OLD_VIEW_NAMES = (u"IronTools - Clash",)
 
 
 def to_mm(v):
@@ -927,9 +928,22 @@ def _solid_fill(doc):
 
 
 def clash_view(doc, create=True):
+    old = None
     for v in DB.FilteredElementCollector(doc).OfClass(DB.View3D):
-        if not v.IsTemplate and v.Name == VIEW_NAME:
+        if v.IsTemplate:
+            continue
+        if v.Name == VIEW_NAME:
             return v
+        if v.Name in _OLD_VIEW_NAMES:
+            old = v
+    if old is not None:
+        if not create:
+            return old
+        try:
+            old.Name = VIEW_NAME          # view made by an earlier version: keep it, new name
+        except Exception:
+            pass
+        return old
     if not create:
         return None
     vft = None

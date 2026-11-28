@@ -8,7 +8,7 @@ a clash 3D view you set up once, and Excel / HTML / Navisworks XML reports."""
 #                 Hard / Clearance / Duplicates, tolerance, scope, precision, max time.
 #   Results     : every clash keeps its ID; each run marks it New / Active / Resolved.
 #                 Reviewed / Approved, Assigned to and Comment are yours. All of it is saved in the model.
-#   3D view     : how the 'IronTools - Clash' view looks; saved until you change it.
+#   3D view     : how the 'IronTools - Clash Viewer' view looks; saved until you change it.
 # ---------------------------------------------------------------
 
 __persistentengine__ = True
