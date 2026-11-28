@@ -1,0 +1,9 @@
+title: Clash Manager
+tooltip: >-
+  Navisworks-style clash detection inside Revit. Set a Left and a Right side (this model and its links,
+  by category and family type), run Hard, Clearance or Duplicates tests, and track every clash between runs
+  (New, Active, Reviewed, Approved, Resolved) with comments. Open a clash in a 3D view set up the way you like,
+  and export Excel / HTML reports with pictures or Navisworks XML.
+author: IronTools
+engine:
+  persistent: true
