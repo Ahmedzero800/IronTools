@@ -121,11 +121,11 @@ LIBRARY = u"__library__"
 
 
 def _available(doc, store, profile, in_library, in_project):
-    """A built-in profile is offered only when its family is in the project or the library
-    folder; the user's own profiles are always offered."""
-    if not profile.get("builtin"):
+    """A family is offered only when it can be used: it is in the project, in the library
+    folder, or (for the user's own families) its saved .rfa file still exists."""
+    if profile["family"] in in_project or profile["family"] in in_library:
         return True
-    return profile["family"] in in_project or profile["family"] in in_library
+    return not profile.get("builtin") and bool(hg.family_path(store, profile))
 
 
 MOUNT_TIP = {"ceiling": u"Ceiling support: hangs from the concrete slab / beam above.",

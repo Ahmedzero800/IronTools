@@ -56,6 +56,8 @@ def id_int(eid):
 #   p_ins    : parameter that takes the insulation thickness ("" = none)
 #   rotate   : extra rotation in degrees (0 or 90) so the clamp sits across the pipe
 #   top_extra_mm : added to p_top (for example an anchor that goes into the slab)
+#   also_size    : more parameters that take the same pipe size
+#   fixed_mm     : {parameter: mm} always set to this value (e.g. a two-pipe family used on one)
 # ------------------------------------------------------------------
 PROFILE_KEYS = ("family", "path", "type", "origin", "p_size", "size_is", "p_center",
                 "p_top", "p_ins", "rotate", "top_extra_mm")
@@ -428,7 +430,8 @@ def render_instance_preview_png(inst, out_path, px=256):
             elif isinstance(g, DB.Solid) and g.Volume > 1e-9:
                 solids.append(g)
     try:
-        walk(inst.get_Geometry(opt))
+        for el in with_parts(inst):
+            walk(el.get_Geometry(opt))
     except Exception:
         return False
     if not solids:
@@ -1323,6 +1326,20 @@ def mount_of(profile):
     return m if m in MOUNTS else "ceiling"
 
 
+def with_parts(inst):
+    """The instance and its shared nested families (their geometry is not in the host's).
+    The Clevis clamp and the Trapeze channel are such parts."""
+    out, todo = [], [inst]
+    while todo:
+        el = todo.pop()
+        out.append(el)
+        try:
+            todo.extend(el.Document.GetElement(i) for i in el.GetSubComponentIds())
+        except Exception:
+            pass
+    return out
+
+
 def geometry_extreme(inst, direction):
     """Largest value of (point . direction) over the real 3D solids of an instance
     (what Navisworks sees). The bounding box is not used: families often carry symbols or
@@ -1345,7 +1362,8 @@ def geometry_extreme(inst, direction):
                         if best[0] is None or v > best[0]:
                             best[0] = v
     try:
-        walk(inst.get_Geometry(opt))
+        for el in with_parts(inst):
+            walk(el.get_Geometry(opt))
     except Exception:
         return None
     return best[0]
@@ -1526,6 +1544,8 @@ class Placer(object):
         values = [(pf.get("p_size"), size), (pf.get("p_ins"), ins)]
         for name in pf.get("also_size") or []:
             values.append((name, size))
+        for name, value_mm in sorted((pf.get("fixed_mm") or {}).items()):
+            values.append((name, mm(value_mm)))
         if pf.get("origin") == "level" and self.mount == "ceiling":
             values.append((pf.get("p_center"), center.Z - level_z))
         angle = math.atan2(X.Y, X.X)
@@ -1648,7 +1668,7 @@ class Placer(object):
     def _read(self, inst):
         """{driven parameter: value} of a support; its offset from the level is under u''."""
         names = [self.pf.get(k) for k in ("p_size", "p_center", "p_ins")] + [self._reach_param()] + \
-            list(self.pf.get("also_size") or [])
+            list(self.pf.get("also_size") or []) + list((self.pf.get("fixed_mm") or {}).keys())
         out = {}
         for name in names:
             p = inst.LookupParameter(name) if name else None
@@ -2127,10 +2147,11 @@ def _solids(inst):
                 walk(x.GetInstanceGeometry())
             elif isinstance(x, DB.Solid) and x.Volume > 1e-9:
                 out.append(x)
-    try:
-        walk(inst.get_Geometry(opt))
-    except Exception:
-        pass
+    for el in with_parts(inst):
+        try:
+            walk(el.get_Geometry(opt))
+        except Exception:
+            pass
     return out
 
 
@@ -2149,7 +2170,17 @@ class ClashChecker(object):
 
     def hits(self, inst):
         """['<model>: <category> <type>', ...] for everything the support cuts into."""
-        bb = inst.get_BoundingBox(None)
+        bb = None
+        for el in with_parts(inst):        # nested shared parts have their own box
+            b = el.get_BoundingBox(None)
+            if b is None:
+                continue
+            if bb is None:
+                bb = DB.BoundingBoxXYZ()
+                bb.Min, bb.Max = b.Min, b.Max
+            else:
+                bb.Min = DB.XYZ(min(bb.Min.X, b.Min.X), min(bb.Min.Y, b.Min.Y), min(bb.Min.Z, b.Min.Z))
+                bb.Max = DB.XYZ(max(bb.Max.X, b.Max.X), max(bb.Max.Y, b.Max.Y), max(bb.Max.Z, b.Max.Z))
         if bb is None:
             return []
         # Shrink overall bbox by 0.3 mm to ignore pure grazing and quickly find candidate elements
@@ -2168,8 +2199,9 @@ class ClashChecker(object):
                 if ti not in self._zone:
                     self._zone[ti] = _read_zone(d, inv, self.flt, self.bbox)
                 box = _transformed_outline(shrunk, inv)
+                own = set(id_int(e.Id) for e in with_parts(inst)) if inv is None else set()
                 cands = [el.Id for el in _touching(self._zone[ti], box.MinimumPoint, box.MaximumPoint)
-                         if inv is not None or el.Id != inst.Id]
+                         if id_int(el.Id) not in own]
                 if not cands:
                     continue
                 if ss is None:

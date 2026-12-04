@@ -2,9 +2,7 @@
   "about": "Ready-made Support Tools settings (parameter mapping only). The .rfa files are not part of IronTools: put them in your library folder.", 
   "profiles": [
     {
-      "family": "SUP_PIPE_CLG-H_Clevis", 
-      "hidden": true, 
-      "hidden_reason": "clamp body is not generated in Revit 2025", 
+      "family": "SUP_PIPE_CLG-H_Clevis",
       "label": "Clevis", 
       "mount": "ceiling", 
       "origin": "bottom", 
@@ -94,9 +92,7 @@
       "type": "AG_L Hanger-Type02"
     }, 
     {
-      "family": "SUP_PIPE_CLG-H_Trapeze", 
-      "hidden": true, 
-      "hidden_reason": "bar is not generated in Revit 2025", 
+      "family": "SUP_PIPE_CLG-H_Trapeze",
       "label": "Trapeze", 
       "mount": "ceiling", 
       "origin": "bottom", 
@@ -172,10 +168,10 @@
       "type": ""
     }, 
     {
-      "family": "SUP_PIPE_FLR-H_DoubleClamp", 
-      "hidden": true, 
-      "hidden_reason": "made for two pipes", 
-      "label": "Double clamp post", 
+      "family": "SUP_PIPE_FLR-H_DoubleClamp",
+      "also_size": ["Support Diameter2"],
+      "fixed_mm": {"Dist1": 0.0, "Dist2": 0.0},
+      "label": "Double post",
       "mount": "floor", 
       "origin": "center", 
       "p_center": "", 
