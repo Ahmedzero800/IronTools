@@ -434,7 +434,7 @@
     {
       "family": "SUP_DUCT_CLG-H_Circular",
       "kind": "duct",
-      "label": "Circular band",
+      "label": "Round duct band",
       "mount": "ceiling",
       "origin": "center",
       "p_center": "",
@@ -534,7 +534,7 @@
     {
       "family": "SUP_DUCT_FLR-H_RoundBase",
       "kind": "duct",
-      "label": "Round base",
+      "label": "Round duct base",
       "mount": "floor",
       "origin": "center",
       "p_center": "",
@@ -580,7 +580,7 @@
     {
       "family": "SUP_DUCT_WALL-H_RoundBracket",
       "kind": "duct",
-      "label": "Round bracket",
+      "label": "Round duct bracket",
       "mount": "wall",
       "origin": "center",
       "p_center": "",

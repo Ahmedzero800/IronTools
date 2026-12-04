@@ -453,7 +453,7 @@ _CARD_STYLE = u"""<Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/pre
   <Setter Property="Cursor" Value="Hand"/>
   <Setter Property="Margin" Value="0,0,8,8"/>
   <Setter Property="Width" Value="92"/>
-  <Setter Property="Height" Value="116"/>
+  <Setter Property="Height" Value="130"/>
   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
     <Border x:Name="bd" CornerRadius="12" Background="#101A2E" BorderBrush="#26324D"
             BorderThickness="2" Padding="4,5,4,4">
@@ -517,7 +517,8 @@ def _gallery_card(opt, style, group_name):
     bmp = _load_image(opt.get("image"))
     card = XamlReader.Parse(
         u'<StackPanel {ns}>{pic}<TextBlock Text="{t}" Foreground="#E6EAF4" FontSize="11.5" '
-        u'TextAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,3,0,0"/>'
+        u'TextAlignment="Center" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" '
+        u'MaxHeight="31" Margin="0,3,0,0"/>'
         u'<TextBlock Text="{b}" Foreground="#8B7BD8" FontSize="10" TextAlignment="Center"/>'
         u'</StackPanel>'.format(ns=_NS, pic=_picture_xaml(68), t=_esc(opt["text"]),
                                 b=_esc(opt.get("badge", u""))))

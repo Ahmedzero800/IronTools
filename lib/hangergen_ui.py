@@ -177,6 +177,8 @@ def family_group(store, doc, label, value, key="family"):
         tip = MOUNT_TIP[mount]
         if p.get("group"):
             tip += u" Can carry several {}s side by side.".format(hg.KIND_LABEL[kind])
+        if kind == "duct" and p.get("p_size") and not p.get("p_width"):
+            tip += u" For round ducts only."
         cards.append({"value": p["family"], "text": p.get("label") or p["family"],
                       "badge": MOUNT_LABEL[mount], "tag": mount, "tab": kind,
                       "title": p["family"], "tip": tip,
