@@ -18,14 +18,16 @@ pyRevit extension for MEP work in Revit (tested on pyRevit 7 / Revit 2023-2025).
 
 ## Support Tools
 
-Pipe supports placed for you, sized to the pipe and fixed to the real structure, with no clashes.
+Supports for **pipes, ducts and cable trays** placed for you, sized to the run and fixed to the real structure, with no clashes.
 
 **Support Generator**
 - **Continuous path**: for runs split by tees and reducers. Click the pipes one by one in order, then press **Esc**. The **starting distance** counts once, at the start of the first pipe; the **support spacing** then runs on over the fittings. A support that would land on a fitting moves back to the **fitting clearance** before it, and the spacing restarts from there.
 - **Along the pipes**: the first support at distance **A** from each pipe end, the rest evenly spread, never more than **B** apart.
 - **Select the point**: click the exact spots, with Revit snaps, in plans, sections, elevations and locked 3D views (in an unlocked 3D view, click on the pipe itself). Each click drops an orange marker (click it again to remove it), then press **Esc** to place them all at once.
-- Families are chosen from picture cards with a Ceiling / Floor / Wall / Riser filter; rest the mouse on a card for a large preview.
-- Pipes are only read, never changed.
+- Families are chosen from picture cards in **Pipe / Duct / Cable tray** tabs, with a Ceiling / Floor / Wall / Riser filter; rest the mouse on a card for a large preview. Rectangular ducts and trays drive the width and height of the support.
+- **Runs side by side**: a trapeze family can carry several pipes (or ducts) at once. Its bar goes under the lowest run and spans them all (up to the widest group you set); the tool remembers which runs it carries.
+- **Move off clashes**: a support that cuts into a beam, slab, column or wall slides along its run (100 mm steps, each way, up to the distance you set) to the nearest free spot. Supports with no free spot are listed and selected.
+- Pipes, ducts and trays are only read, never changed.
 - Sized to the pipe **and its insulation**, turned across the pipe, and stamped with its pipe so running again does not double them.
 
 **Four mount types**, chosen by the family:
@@ -35,7 +37,7 @@ Pipe supports placed for you, sized to the pipe and fixed to the real structure,
 | Ceiling | Underside of the **concrete** slab or beam above | Rod up; steel joists, finishes and ceilings are ignored |
 | Floor | Top of the floor below | Post down; it checks the whole base, not only the centre |
 | Wall | Nearest wall beside a horizontal pipe | Bracket turned to face the wall |
-| Riser | Nearest wall around a vertical pipe | Clamp / bracket to the wall |
+| Riser | Nearest wall around a vertical pipe, or the slab above | Clamp / bracket to the wall, or a riser hanger hung from the slab |
 
 It looks in this model **and every loaded link** (structural or architectural). Every support ends **1 mm before** the concrete, floor or wall, measured on its real 3D geometry (anchors and base plates included), so nothing clashes in Navisworks. After each run a clash check (it can be switched off) lists and selects any support that still touches structure or a wall (demolished elements are ignored).
 
@@ -43,7 +45,7 @@ It looks in this model **and every loaded link** (structural or architectural). 
 
 **Replace Support**: swap supports for another family in one go, at the same spots. Comments, Mark and workset are kept.
 
-**Your support families.** IronTools ships ready settings for a set of round-pipe support families (`lib/support_profiles.json`). The families themselves are not included: choose **Library folder...** in the dialog and point it at the folder with your `.rfa` files. Families whose names match a ready setting appear in the list by themselves (for example `SUP_PIPE_FLR-H_TPost.rfa` shows as *Floor: T-post*). Any other family: **+ Add family...**; the tool guesses which parameters to drive and you check them once. If a project does not have the family yet, it is loaded from the library folder. Everything is one Ctrl+Z.
+**Your support families.** IronTools ships ready settings for a set of pipe, duct and cable tray support families (`lib/support_profiles.json`). The families themselves are not included: choose **Library folder...** in the dialog and point it at the folder with your `.rfa` files (sub-folders such as `PIPE`, `DUCT`, `CT` are fine). A picture with the same name next to an `.rfa` is used as its card. Take an `.rfa` out of the folder and its card goes away. Families whose names match a ready setting appear in the list by themselves (for example `SUP_PIPE_FLR-H_TPost.rfa` shows as *Floor: T-post*). Any other family: **+ Add family...**; the tool guesses which parameters to drive and you check them once. If a project does not have the family yet, it is loaded from the library folder. Everything is one Ctrl+Z.
 
 <p align="center"><img src="docs/images/support-generator.png" width="720"></p>
 <p align="center"><img src="docs/images/support-readjust.png" width="440"> <img src="docs/images/support-result.png" width="360"></p>

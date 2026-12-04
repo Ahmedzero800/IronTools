@@ -18,8 +18,21 @@ def edit_profile(profile, params):
     none = [(u"", u"(none)")]
     opts = [(n, n) for n in params]
     groups = [
-        {"key": "p_size", "label": u"Pipe size goes into", "options": opts,
-         "value": profile.get("p_size")},
+        {"key": "kind", "label": u"This support is for",
+         "options": [("pipe", u"Pipes"), ("duct", u"Ducts"), ("tray", u"Cable trays")],
+         "value": hg.profile_kind(profile)},
+        {"key": "mount", "label": u"It is fixed to",
+         "options": [("ceiling", u"Ceiling"), ("floor", u"Floor"), ("wall", u"Wall"),
+                     ("riser", u"Wall (vertical pipe)")],
+         "value": hg.mount_of(profile)},
+        {"key": "p_size", "label": u"Round size (pipe / round duct) goes into", "options": none + opts,
+         "value": profile.get("p_size", u"")},
+        {"key": "p_width", "label": u"Width (rectangular duct / tray) goes into", "options": none + opts,
+         "value": profile.get("p_width", u"")},
+        {"key": "p_height", "label": u"Height (rectangular duct / tray) goes into",
+         "options": none + opts, "value": profile.get("p_height", u"")},
+        {"key": "p_reach", "label": u"Rod / post / arm length (to the structure) goes into",
+         "options": none + opts, "value": profile.get("p_reach") or profile.get("p_top", u"")},
         {"key": "size_is", "label": u"That parameter is the clamp",
          "options": [("diameter", u"Diameter"), ("radius", u"Radius")],
          "value": profile.get("size_is", "diameter")},
@@ -47,11 +60,12 @@ def edit_profile(profile, params):
         icon=u"settings", ok_text=u"Save", width=760, columns=2, max_height=720)
     if not values:
         return None
-    if not values.get("p_size"):
-        ui.alert(TITLE, "Choose the parameter that takes the pipe size.", "warning")
+    if not (values.get("p_size") or values.get("p_width")):
+        ui.alert(TITLE, "Choose the parameter that takes the size (round size or width).", "warning")
         return None
     new = dict(profile)
-    for key in ("p_size", "size_is", "p_top", "p_center", "p_ins", "origin", "rotate", "top_extra_mm"):
+    for key in ("kind", "mount", "p_size", "p_width", "p_height", "p_reach", "size_is", "p_top",
+                "p_center", "p_ins", "origin", "rotate", "top_extra_mm"):
         new[key] = values.get(key)
     return new
 
@@ -65,8 +79,11 @@ def ensure_family(doc, profile, store=None):
     path = hg.family_path(store or {}, profile)
     if not path:
         return None
-    with revit.Transaction("Load support family"):
-        fam = hg.load_family(doc, path)
+    try:
+        with revit.Transaction("Load support family"):
+            fam = hg.load_family(doc, path)
+    except Exception:
+        fam = None
     return fam
 
 
@@ -120,37 +137,56 @@ def family_label(profile):
 LIBRARY = u"__library__"
 
 
-def _available(doc, store, profile, in_library, in_project):
-    """A family is offered only when it can be used: it is in the project, in the library
-    folder, or (for the user's own families) its saved .rfa file still exists."""
-    if profile["family"] in in_project or profile["family"] in in_library:
+def _available(doc, store, profile, in_library, in_project, index=None):
+    """A family is offered only when it can be used: it is in the library folder or the project,
+    or (for the user's own families) its saved .rfa file still exists. A ready-made (built-in)
+    family that is only in the project but no longer in the library folder is not offered:
+    removing its .rfa from the library takes it out of the tool."""
+    name = profile["family"]
+    if name in in_library:
         return True
-    return not profile.get("builtin") and bool(hg.family_path(store, profile))
+    if profile.get("builtin"):
+        return name in in_project and not in_library     # no library at all: use what is loaded
+    if name in in_project:
+        return True
+    return bool(hg.family_path(store, profile, index))
 
 
 MOUNT_TIP = {"ceiling": u"Ceiling support: hangs from the concrete slab / beam above.",
              "floor": u"Floor support: stands on the floor below.",
-             "wall": u"Wall support: fixed to the nearest wall beside a horizontal pipe.",
+             "wall": u"Wall support: fixed to the nearest wall beside a horizontal run.",
              "riser": u"Riser support: fixes a vertical pipe to the nearest wall."}
+
+KIND_TAB = {"pipe": u"Pipe", "duct": u"Duct", "tray": u"Cable tray"}
 
 
 def family_group(store, doc, label, value, key="family"):
-    """The picture gallery to choose a support family (cards + mount filter + library chips)."""
-    in_library = hg.library_families(store)
+    """The picture gallery to choose a support family: Pipe / Duct / Cable tray tabs, a mount
+    filter (Ceiling / Floor / Wall / Riser) and the library chips."""
+    index = hg.library_index(store)
+    in_library = set(index.keys())
     in_project = set(f.Name for f in DB.FilteredElementCollector(doc).OfClass(DB.Family))
     profiles = [p for p in store.get("profiles", [])
-                if not p.get("hidden") and _available(doc, store, p, in_library, in_project)]
-    profiles.sort(key=lambda p: (hg.MOUNTS.index(hg.mount_of(p)), family_label(p).lower()))
+                if not p.get("hidden") and _available(doc, store, p, in_library, in_project, index)]
+    profiles.sort(key=lambda p: (hg.KINDS.index(hg.profile_kind(p)),
+                                 hg.MOUNTS.index(hg.mount_of(p)), family_label(p).lower()))
     cards = []
     for p in profiles:
         mount = hg.mount_of(p)
+        kind = hg.profile_kind(p)
+        tip = MOUNT_TIP[mount]
+        if p.get("group"):
+            tip += u" Can carry several {}s side by side.".format(hg.KIND_LABEL[kind])
         cards.append({"value": p["family"], "text": p.get("label") or p["family"],
-                      "badge": MOUNT_LABEL[mount], "tag": mount, "title": p["family"],
-                      "tip": MOUNT_TIP[mount], "image": hg.preview_for_profile(store, p, doc)})
+                      "badge": MOUNT_LABEL[mount], "tag": mount, "tab": kind,
+                      "title": p["family"], "tip": tip,
+                      "image": hg.preview_for_profile(store, p, doc, index)})
     lib = store.get("library") or u""
     lib_text = u"Library folder..." if not lib else u"Library: " + os.path.basename(lib.rstrip(u"\\/"))
     used = set(c["tag"] for c in cards)
+    kinds = set(c["tab"] for c in cards)
     return {"key": key, "label": label, "cards": cards, "value": value,
+            "tabs": [(k, KIND_TAB[k]) for k in hg.KINDS if k in kinds],
             "filters": [(m, MOUNT_LABEL[m]) for m in hg.MOUNTS if m in used],
             "options": [(ADD, u"+ Add family..."), (LIBRARY, lib_text)]}
 
@@ -185,6 +221,14 @@ def resolve_family(doc, store, choice, edit=False):
             return None, None
         profile = matches[0]
     family = ensure_family(doc, profile, store)
+    path = hg.family_path(store, profile)
+    if family is None and path:
+        ui.alert(TITLE, u"Revit would not load '{}':\n{}\n\nThis usually means a family nested in it "
+                 u"(shared) has the same name as one already in this project but a different "
+                 u"category - for example 'Barra_Generica'. Rename that nested family inside the .rfa "
+                 u"(or give it the same category) and try again.".format(profile["family"], path),
+                 "error", "Support family not loaded")
+        return None, None
     if family is None:
         ui.alert(TITLE, u"'{}' is not in this project and its .rfa was not found in the library "
                  u"folder:\n{}\n\nUse 'Library folder...' or '+ Add family...'.".format(
@@ -226,10 +270,73 @@ def save_calibration(store, placers):
             pass
 
 
-def clash_group(value):
-    """Chip group: check the new supports against the structure or not."""
+def clash_group(value, allow_shift=True):
+    """Chip group: check the new supports against the structure, move them off clashes, or not."""
+    options = [("check", u"Check only"), ("fast", u"Fast (skip)")]
+    if allow_shift:
+        options.insert(0, ("shift", u"Move off clashes"))
+    elif value == "shift":
+        value = "check"
     return {"key": "clash", "label": u"Clash check after placing",
-            "options": [("check", u"Check clashes"), ("fast", u"Fast (skip)")], "value": value}
+            "options": options, "value": value}
+
+
+def shift_clashes(doc, placer, ids, title, max_shift_mm=600):
+    """Move new supports that cut into the structure / a wall along their run (up to
+    `max_shift_mm` each way) to the nearest free spot. Opens its own transaction.
+    Returns (number moved, clashing ids that could not move, note lines)."""
+    from pyrevit import script
+    els = [el for el in [doc.GetElement(i) for i in ids] if el is not None]
+    if not els:
+        return 0, [], []
+    checker = hg.ClashChecker(doc, hg.compute_work_bbox(els, pad_xy=hg.mm(3000 + max_shift_mm)))
+    owners = {}
+    for el in els:
+        data = hg.read_stamp(el) or {}
+        owners.setdefault(data.get("pipe"), []).append(float(data.get("d", 0)))
+    moved, stuck = [], []
+    t = DB.Transaction(doc, title + " - move off clashes")
+    t.Start()
+    try:
+        for el in els:
+            data = hg.read_stamp(el) or {}
+            pipe = doc.GetElement(data.get("pipe") or u"")
+            if pipe is None or not hg.is_pipe(pipe):
+                continue
+            dist = float(data.get("d", 0))
+            partners = hg.group_partners(doc, pipe, dist, data.get("group"))
+            others = [d for d in owners.get(data.get("pipe"), []) if abs(d - dist) > 1e-6]
+            nd, hits = hg.shift_off_clash(placer, checker, el, pipe, dist, partners, others,
+                                          max_shift=hg.mm(max_shift_mm))
+            if nd is not None:
+                moved.append((el.Id, hg.to_mm(nd - dist)))
+                lst = owners.get(data.get("pipe"), [])
+                if dist in lst:
+                    lst[lst.index(dist)] = nd
+            elif hits:
+                stuck.append((el.Id, hits))
+        t.Commit()
+    except Exception:
+        if t.HasStarted() and not t.HasEnded():
+            t.RollBack()
+        raise
+    notes = []
+    if moved or stuck:
+        out = script.get_output()
+        if moved:
+            out.print_md(u"### {} - supports moved off a clash".format(title))
+            for eid, delta in moved:
+                out.print_md(u"- {} : moved {:+.0f} mm along its run".format(out.linkify(eid), delta))
+            notes.append(u"{} support(s) moved along the run to get off a clash.".format(len(moved)))
+        if stuck:
+            out.print_md(u"### {} - supports still in a clash (no free spot within {} mm)".format(
+                title, max_shift_mm))
+            for eid, h in stuck:
+                out.print_md(u"- {} : {}".format(out.linkify(eid), u"; ".join(h)))
+            notes.append(u"{} support(s) still touch the structure or a wall: no free spot within "
+                         u"{} mm. They are selected and listed in the pyRevit output window."
+                         .format(len(stuck), max_shift_mm))
+    return len(moved), [e for e, _ in stuck], notes
 
 
 def clash_details(doc, ids, title):
@@ -318,18 +425,22 @@ def select_ids(uidoc, ids):
 # lives in a TransactionGroup that is rolled back: nothing of it stays in the model.
 # ------------------------------------------------------------------
 class _PipeFilter(ISelectionFilter):
+    """Only runs of one kind (pipes, ducts or cable trays) can be picked."""
+    def __init__(self, kind="pipe"):
+        self.kind = kind
+
     def AllowElement(self, element):
-        return hg.is_pipe(element)
+        return hg.is_pipe(element, self.kind)
 
     def AllowReference(self, reference, point):
         return True
 
 
-def pick_pipes(doc, uidoc, prompt):
-    """Pick several pipes, then Finish. [] when cancelled."""
+def pick_pipes(doc, uidoc, prompt, kind="pipe"):
+    """Pick several runs of `kind`, then Finish. [] when cancelled."""
     try:
         return [doc.GetElement(r) for r in
-                uidoc.Selection.PickObjects(ObjectType.Element, _PipeFilter(), prompt)]
+                uidoc.Selection.PickObjects(ObjectType.Element, _PipeFilter(kind), prompt)]
     except OperationCanceledException:
         return []
 
@@ -347,7 +458,7 @@ def _run(doc, name, action):
         raise
 
 
-def pick_path(doc, uidoc, mount):
+def pick_path(doc, uidoc, mount, kind="pipe"):
     """Continuous path: click the pipes one by one, in order. Clicking the last one again takes
     it back; Esc = done. Returns ([pipes], point of the first click)."""
     view = uidoc.ActiveView
@@ -360,12 +471,12 @@ def pick_path(doc, uidoc, mount):
     group.Start()
     try:
         while True:
-            prompt = (u"Continuous path: {}click pipe {} of the path, in order ({} picked). Click the "
+            prompt = (u"Continuous path: {}click {} {} of the path, in order ({} picked). Click the "
                       u"last one again to undo it. Esc = place the supports".format(
-                          note, len(ids) + 1, len(ids)))
+                          note, hg.KIND_LABEL[kind], len(ids) + 1, len(ids)))
             note = u""
             try:
-                ref = uidoc.Selection.PickObject(ObjectType.Element, _PipeFilter(), prompt)
+                ref = uidoc.Selection.PickObject(ObjectType.Element, _PipeFilter(kind), prompt)
             except OperationCanceledException:
                 break
             pipe = doc.GetElement(ref)
@@ -407,7 +518,7 @@ def _set_work_plane(doc, view):
     view.SketchPlane = DB.SketchPlane.Create(doc, plane)
 
 
-def pick_spots(doc, uidoc, mount, candidates=None):
+def pick_spots(doc, uidoc, mount, candidates=None, kind="pipe"):
     """Select the point: every click (with object snaps) drops an orange marker on the nearest
     pipe; clicking a marker again removes it; Esc = done. Returns [(pipe, dist), ...]."""
     view = uidoc.ActiveView
@@ -422,7 +533,7 @@ def pick_spots(doc, uidoc, mount, candidates=None):
     try:
         index = None
         if not on_element:
-            index = hg.pipe_index(doc, view, candidates)
+            index = hg.pipe_index(doc, view, candidates, kind)
             try:
                 _run(doc, "Work plane", lambda: _set_work_plane(doc, view))
             except Exception:
@@ -435,7 +546,7 @@ def pick_spots(doc, uidoc, mount, candidates=None):
             note = u""
             try:
                 if on_element:
-                    ref = uidoc.Selection.PickObject(ObjectType.PointOnElement, _PipeFilter(), prompt)
+                    ref = uidoc.Selection.PickObject(ObjectType.PointOnElement, _PipeFilter(kind), prompt)
                     pipe = doc.GetElement(ref)
                     line = hg.pipe_line(pipe)
                     if line is None:
@@ -451,7 +562,7 @@ def pick_spots(doc, uidoc, mount, candidates=None):
             except OperationCanceledException:
                 break
             if pipe is None:
-                note = (u"[no pipe near that point] " if dist == "none" else
+                note = (u"[no {} near that point] ".format(hg.KIND_LABEL[kind]) if dist == "none" else
                         u"[that pipe is {} - not for this support] ".format(
                             u"horizontal" if mount == "riser" else u"vertical"))
                 continue

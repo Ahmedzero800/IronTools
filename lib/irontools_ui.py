@@ -23,7 +23,7 @@ clr.AddReference("PresentationCore")
 clr.AddReference("WindowsBase")
 clr.AddReference("System.Xaml")
 
-from System.Windows import Visibility, Thickness
+from System.Windows import Visibility, Thickness, FontWeights
 from System.Windows.Markup import XamlReader
 from System.Windows.Input import Key
 from System.Windows.Controls import Button
@@ -573,7 +573,7 @@ def ask_choices(title, subtitle=u"", groups=None, fields=None, rows=None, note=u
     for gi, grp in enumerate(groups):
         inner = u'<WrapPanel x:Name="G_{}"/>'.format(gi)
         if grp.get("cards"):
-            inner = (u'<WrapPanel x:Name="GF_{gi}"/><ScrollViewer MaxHeight="252" Margin="0,2,0,6" '
+            inner = (u'<WrapPanel x:Name="GT_{gi}" Margin="0,0,0,6"/><WrapPanel x:Name="GF_{gi}"/><ScrollViewer MaxHeight="252" Margin="0,2,0,6" '
                      u'VerticalScrollBarVisibility="Auto">{sb}<WrapPanel x:Name="GC_{gi}"/>'
                      u'</ScrollViewer>'.format(gi=gi, sb=_DARK_SCROLL)) + inner
         group_parts.append(
@@ -652,7 +652,7 @@ def ask_choices(title, subtitle=u"", groups=None, fields=None, rows=None, note=u
         return rb
 
     def _fill_cards(gi, grp, items):
-        cards = []
+        cards = []          # (radio, filter tag, tab)
         panel = win.FindName("GC_{}".format(gi))
         name_run = win.FindName("GS_{}".format(gi))
         for opt in grp["cards"]:
@@ -660,18 +660,65 @@ def ask_choices(title, subtitle=u"", groups=None, fields=None, rows=None, note=u
             rb.Checked += lambda s, a, text=opt["text"]: setattr(name_run, "Text", u":  " + text)
             panel.Children.Add(rb)
             items.append((rb, opt["value"]))
-            cards.append((rb, opt.get("tag")))
+            cards.append((rb, opt.get("tag"), opt.get("tab")))
+        tabs = list(grp.get("tabs") or [])
+        start_tab = None
+        if tabs:
+            start_tab = tabs[0][0]
+            for opt in grp["cards"]:
+                if opt["value"] == grp.get("value") and opt.get("tab"):
+                    start_tab = opt["tab"]
+        view = {"tab": start_tab, "flt": None}
+        flt_chips = []      # (chip, tag)
+
+        def _apply():
+            for rb, t, tab in cards:
+                ok = (view["tab"] is None or tab == view["tab"]) and \
+                    (view["flt"] is None or t == view["flt"])
+                rb.Visibility = Visibility.Visible if ok else Visibility.Collapsed
+            # filter chips only for the mounts this tab has
+            here = set(t for _, t, tab in cards if view["tab"] is None or tab == view["tab"])
+            for chip, tag in flt_chips:
+                chip.Visibility = Visibility.Visible if tag is None or tag in here else \
+                    Visibility.Collapsed
+
+        def _set_tab(tab):
+            view["tab"] = tab
+            view["flt"] = None
+            for chip, tag in flt_chips:
+                if tag is None:
+                    chip.IsChecked = True
+            _apply()
+            # the chosen card went out of sight: choose the first card of this tab
+            if any(rb.IsChecked and rb.Visibility != Visibility.Visible for rb, _, _ in cards):
+                for rb, _, tb in cards:
+                    if tb == tab:
+                        rb.IsChecked = True
+                        break
+
+        def _set_filter(tag):
+            view["flt"] = tag
+            _apply()
+
+        if tabs:
+            tbar = win.FindName("GT_{}".format(gi))
+            for tab, text in tabs:
+                chip = _chip(text, u"tab_{}".format(gi))
+                chip.FontSize = 14
+                chip.FontWeight = FontWeights.SemiBold
+                chip.MinWidth = 110
+                chip.IsChecked = tab == start_tab
+                chip.Checked += lambda s, a, tab=tab: _set_tab(tab)
+                tbar.Children.Add(chip)
         if grp.get("filters"):
             bar = win.FindName("GF_{}".format(gi))
-
-            def _filter(tag):
-                for rb, t in cards:
-                    rb.Visibility = Visibility.Visible if tag is None or t == tag else Visibility.Collapsed
             for tag, text in [(None, u"All")] + list(grp["filters"]):
                 chip = _chip(text, u"flt_{}".format(gi))
                 chip.IsChecked = tag is None
-                chip.Checked += lambda s, a, tag=tag: _filter(tag)
+                chip.Checked += lambda s, a, tag=tag: _set_filter(tag)
                 bar.Children.Add(chip)
+                flt_chips.append((chip, tag))
+        _apply()
         return name_run
 
     radios = []   # per group: list of (radio, value)

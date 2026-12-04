@@ -47,10 +47,10 @@ values = ui.ask_choices(
             {"key": "edit", "label": u"Family settings",
              "options": [("no", u"Use saved settings"), ("yes", u"Check / edit first")],
              "value": "no"},
-            hui.clash_group(cfg.get_option("clash", "check"))],
+            hui.clash_group(cfg.get_option("clash", "shift"))],
     fields=[{"key": "norod", "label": u"Rod if nothing is above", "unit": u"mm",
              "value": cfg.get_option("norod_mm", "1000"), "hint": u"Above the top of the pipe"}],
-    note=u"Each support is rebuilt at the same spot on its pipe. Comments, Mark and workset are kept.",
+    note=u"Each support is rebuilt at the same spot on its pipe / duct / cable tray. Comments, Mark and workset are kept.",
     icon=u"hanger", ok_text=u"Replace", width=850, columns=2, max_height=560)
 if not values:
     script.exit()
@@ -86,6 +86,8 @@ zone = hg.compute_work_bbox([(pipe, dist) for _, pipe, dist in located if pipe i
 
 finder = hg.StructureFinder(doc, zone, use_floors, use_beams)
 placer = hg.Placer(doc, profile, symbol, finder, no_structure_rod=hg.mm(values["norod"]), store=store)
+tgroup = DB.TransactionGroup(doc, TITLE)
+tgroup.Start()
 t = DB.Transaction(doc, TITLE)
 t.Start()
 try:
@@ -100,13 +102,17 @@ try:
             if pipe is None:
                 lost.append((h.Id, dist))
                 continue
-            inst = placer.replace(h, pipe, dist)
+            # a multi-run trapeze stays one when the new family can carry several runs too
+            partners = hg.group_partners(doc, pipe, dist, (hg.read_stamp(h) or {}).get("group")) \
+                if profile.get("group") else []
+            inst = placer.replace(h, pipe, dist, partners)
             if inst is not None:
                 new_ids.append(inst.Id)
     t.Commit()
 except Exception as ex:
     if t.HasStarted() and not t.HasEnded():
         t.RollBack()
+    tgroup.RollBack()
     ui.alert(TITLE, u"{}".format(ex), "error", "Nothing was changed")
     script.exit()
 hui.save_calibration(store, [placer])
@@ -114,8 +120,18 @@ hui.save_calibration(store, [placer])
 # Result
 # ---------------------------------------------------------------
 details = []
-check = values["clash"] == "check"
-clashing, notes = hui.clash_details(doc, new_ids, TITLE) if new_ids and check else ([], [])
+check = values["clash"] in ("check", "shift")
+if new_ids and values["clash"] == "shift":
+    try:
+        _, clashing, notes = hui.shift_clashes(doc, placer, new_ids, TITLE)
+    except Exception as ex:
+        clashing, notes = hui.clash_details(doc, new_ids, TITLE)
+        notes.append(u"Could not move supports off clashes: {}".format(ex))
+elif new_ids and check:
+    clashing, notes = hui.clash_details(doc, new_ids, TITLE)
+else:
+    clashing, notes = [], []
+tgroup.Assimilate()         # replacing + moving off clashes = one Ctrl+Z
 details += notes
 if already:
     details.append(u"{} support(s) already used this family.".format(already))

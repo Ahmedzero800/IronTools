@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Support Generator engine (no UI): place pipe supports along pipes, sized to the pipe
-(and its insulation) and with the rod reaching the nearest slab / beam above.
+"""Support Generator engine (no UI): place supports along pipes, ducts and cable trays, sized to
+the run (and its insulation) and with the rod / post / arm reaching the slab, floor or wall.
 
 Works with any support family through a "profile" that tells the tool which family
 parameters to drive. See PROFILE FIELDS below.
@@ -58,6 +58,16 @@ def id_int(eid):
 #   top_extra_mm : added to p_top (for example an anchor that goes into the slab)
 #   also_size    : more parameters that take the same pipe size
 #   fixed_mm     : {parameter: mm} always set to this value (e.g. a two-pipe family used on one)
+#   kind         : "pipe" (default), "duct" or "tray" - what the support carries
+#   mount        : "ceiling", "floor", "wall" or "riser" (vertical pipe)
+#   p_reach      : parameter = rod / post / arm length to the structure (measured and calibrated)
+#   p_width      : parameter that takes the width of a rectangular duct / tray (or of a trapeze
+#                  group); p_height the height. width_add_mm / height_add_mm are added to them.
+#   size_add_mm  : added to the size that goes into p_size (e.g. a trapeze wider than the pipe)
+#   size_plus_mm : {parameter: mm} = size + mm (e.g. a frame width that follows the pipe)
+#   group        : True = one support can carry several runs side by side (trapeze)
+#   riser_hang   : True = riser support hung from the slab (post beside the pipe, post_mm away)
+#   cx/cy/cz_k, cx/cy/cz_mm : run centre from the origin, in family axes (k x half size + mm)
 # ------------------------------------------------------------------
 PROFILE_KEYS = ("family", "path", "type", "origin", "p_size", "size_is", "p_center",
                 "p_top", "p_ins", "rotate", "top_extra_mm")
@@ -179,25 +189,39 @@ def save_profiles(data):
         fh.write(u"{}".format(json.dumps(keep, indent=2, ensure_ascii=False)))
 
 
-def family_path(store, profile):
-    """The .rfa of a profile: its own saved path, else '<library folder>\\<family>.rfa'."""
+import re
+_BACKUP_RFA = re.compile(r"\.\d{4}$")       # Revit backups: Family.0001.rfa
+
+
+def library_index(store):
+    """{family name: .rfa path} of every family in the library folder and its sub-folders
+    (e.g. PIPE, DUCT, CT). Revit backup files are skipped."""
+    lib = (store or {}).get("library") or u""
+    out = {}
+    if not lib or not os.path.isdir(lib):
+        return out
+    for root, _dirs, files in os.walk(lib):
+        for f in files:
+            name, ext = os.path.splitext(f)
+            if ext.lower() != u".rfa" or _BACKUP_RFA.search(name):
+                continue
+            out.setdefault(name, os.path.join(root, f))
+    return out
+
+
+def family_path(store, profile, index=None):
+    """The .rfa of a profile: its own saved path, else the library folder (any sub-folder)."""
     own = profile.get("path") or u""
     if own and os.path.isfile(own):
         return own
-    lib = (store or {}).get("library") or u""
-    if lib:
-        cand = os.path.join(lib, profile["family"] + u".rfa")
-        if os.path.isfile(cand):
-            return cand
-    return u""
+    if index is None:
+        index = library_index(store)
+    return index.get(profile["family"], u"")
 
 
 def library_families(store):
-    """Family names (without .rfa) found in the library folder."""
-    lib = (store or {}).get("library") or u""
-    if not lib or not os.path.isdir(lib):
-        return set()
-    return set(os.path.splitext(f)[0] for f in os.listdir(lib) if f.lower().endswith(u".rfa"))
+    """Family names (without .rfa) found in the library folder and its sub-folders."""
+    return set(library_index(store).keys())
 
 
 def invalidate_reach_cache(data, family_name):
@@ -544,18 +568,23 @@ def render_instance_preview_png(inst, out_path, px=256):
     return True
 
 
-def preview_for_profile(store, profile, doc=None):
-    """Return path to a cached PNG thumbnail for `profile` (or u'' if unavailable)."""
+def preview_for_profile(store, profile, doc=None, index=None):
+    """Return path to a PNG thumbnail for `profile` (or u'' if unavailable): a picture with the
+    same name next to the .rfa in the library wins, then the shipped one, then a cached one."""
     fam_name = (profile or {}).get("family") or u""
     if not fam_name:
         return u""
+    rfa = family_path(store, profile, index)
+    if rfa:
+        beside = os.path.splitext(rfa)[0] + u".png"
+        if os.path.isfile(beside):
+            return beside
     builtin_png = os.path.join(BUILTIN_PREVIEWS_DIR, fam_name + u".png")
     if os.path.isfile(builtin_png):
         return builtin_png
     user_png = os.path.join(_user_previews_dir(), fam_name + u".png")
     if os.path.isfile(user_png):
         return user_png
-    rfa = family_path(store, profile)
     if rfa and extract_rfa_preview_png(rfa, user_png):
         return user_png
     if doc is not None:
@@ -652,10 +681,44 @@ def family_length_params(doc, family):
 # ------------------------------------------------------------------
 # Pipe helpers (100% READ-ONLY)
 # ------------------------------------------------------------------
-def is_pipe(el):
-    return (el is not None and el.Category is not None
-            and id_int(el.Category.Id) == int(DB.BuiltInCategory.OST_PipeCurves)
-            and isinstance(getattr(el, "Location", None), DB.LocationCurve))
+# The tool supports three kinds of straight runs. In this module a "pipe" means any of them
+# (the names stayed from when it did pipes only): pipe, duct (round or rectangular) and cable tray.
+RUN_CATS = {"pipe": DB.BuiltInCategory.OST_PipeCurves,
+            "duct": DB.BuiltInCategory.OST_DuctCurves,
+            "tray": DB.BuiltInCategory.OST_CableTray}
+KINDS = ("pipe", "duct", "tray")
+KIND_LABEL = {"pipe": u"pipe", "duct": u"duct", "tray": u"cable tray"}
+
+
+def kind_of(el):
+    """'pipe', 'duct' or 'tray' for a run element, else None."""
+    try:
+        cid = id_int(el.Category.Id)
+    except Exception:
+        return None
+    for k, bic in RUN_CATS.items():
+        if cid == int(bic):
+            return k
+    return None
+
+
+def profile_kind(profile):
+    k = (profile or {}).get("kind") or "pipe"
+    return k if k in KINDS else "pipe"
+
+
+def run_filter(kind=None):
+    """Category filter for the runs of one kind (or all kinds)."""
+    cats = [RUN_CATS[kind]] if kind in RUN_CATS else [RUN_CATS[k] for k in KINDS]
+    return DB.ElementMulticategoryFilter(List[DB.BuiltInCategory](cats))
+
+
+def is_pipe(el, kind=None):
+    """A straight-capable run (pipe, duct or cable tray; only `kind` when given)."""
+    if el is None or not isinstance(getattr(el, "Location", None), DB.LocationCurve):
+        return False
+    k = kind_of(el)
+    return k is not None and (kind is None or k == kind)
 
 
 def pipe_line(pipe):
@@ -668,17 +731,60 @@ def is_vertical(line, limit_deg=45.0):
     return abs(d.Z) > math.sin(math.radians(limit_deg))
 
 
+def _len_param(el, bip):
+    try:
+        p = el.get_Parameter(bip)
+        if p is not None and p.HasValue and p.AsDouble() > 1e-9:
+            return p.AsDouble()
+    except Exception:
+        pass
+    return None
+
+
+def is_round(el):
+    """Round pipe / round duct (cable trays and rectangular or oval ducts are not)."""
+    k = kind_of(el)
+    if k == "pipe":
+        return True
+    if k == "duct":
+        return _len_param(el, DB.BuiltInParameter.RBS_CURVE_DIAMETER_PARAM) is not None
+    return False
+
+
+def outer_size(el):
+    """(width across, height) of the run without insulation, in feet."""
+    k = kind_of(el)
+    if k == "duct":
+        d = _len_param(el, DB.BuiltInParameter.RBS_CURVE_DIAMETER_PARAM)
+        if d is not None:
+            return d, d
+        w = _len_param(el, DB.BuiltInParameter.RBS_CURVE_WIDTH_PARAM) or mm(300)
+        h = _len_param(el, DB.BuiltInParameter.RBS_CURVE_HEIGHT_PARAM) or w
+        return w, h
+    if k == "tray":
+        w = _len_param(el, DB.BuiltInParameter.RBS_CABLETRAY_WIDTH_PARAM) or mm(300)
+        h = _len_param(el, DB.BuiltInParameter.RBS_CABLETRAY_HEIGHT_PARAM) or mm(100)
+        return w, h
+    d = _len_param(el, DB.BuiltInParameter.RBS_PIPE_OUTER_DIAMETER) or \
+        _len_param(el, DB.BuiltInParameter.RBS_PIPE_DIAMETER_PARAM) or mm(50)
+    return d, d
+
+
 def outer_diameter(pipe):
-    p = pipe.get_Parameter(DB.BuiltInParameter.RBS_PIPE_OUTER_DIAMETER)
-    if p and p.HasValue and p.AsDouble() > 0:
-        return p.AsDouble()
-    p = pipe.get_Parameter(DB.BuiltInParameter.RBS_PIPE_DIAMETER_PARAM)
-    return p.AsDouble() if p else mm(50)
+    """Pipe outside diameter; for ducts and trays the height (what matters above / below)."""
+    return outer_size(pipe)[1]
 
 
 def nominal_diameter(pipe):
-    p = pipe.get_Parameter(DB.BuiltInParameter.RBS_PIPE_DIAMETER_PARAM)
-    return p.AsDouble() if p else outer_diameter(pipe)
+    p = _len_param(pipe, DB.BuiltInParameter.RBS_PIPE_DIAMETER_PARAM)
+    return p if p is not None else outer_diameter(pipe)
+
+
+def size_text(el):
+    w, h = outer_size(el)
+    if is_round(el):
+        return u"{:g}".format(round(to_mm(w), 1))
+    return u"{:g}x{:g}".format(round(to_mm(w), 1), round(to_mm(h), 1))
 
 
 def insulation(pipe):
@@ -721,6 +827,8 @@ SPACING_BY_SIZE = [(25, 2100), (50, 3000), (80, 3700), (100, 4300), (150, 5200),
 
 
 def spacing_for(pipe):
+    if kind_of(pipe) != "pipe":
+        return mm(3000)         # ducts / trays: common maximum hanger spacing
     dn = to_mm(nominal_diameter(pipe))
     for limit, spacing in SPACING_BY_SIZE:
         if dn <= limit + 0.5:
@@ -1077,8 +1185,53 @@ def _schema():
     return sb.Finish()
 
 
-def stamp(hanger, pipe, dist, center_z=None):
-    """Remember on the support which pipe it belongs to and how far along it is."""
+def pipe_center_z(pipe, dist):
+    line = pipe_line(pipe)
+    return (line.GetEndPoint(0) + line.Direction * dist).Z
+
+
+def group_partners(doc, lead, dist, uids):
+    """The other runs of a multi-run trapeze (saved UniqueIds) at the support's spot:
+    [(run, dist along it), ...]. Runs that were deleted or no longer pass there are dropped."""
+    if not uids:
+        return []
+    line = pipe_line(lead)
+    if line is None:
+        return []
+    c = line.GetEndPoint(0) + line.Direction * dist
+    out = []
+    for uid in uids:
+        run = doc.GetElement(uid)
+        res = _cross_point(run, c, line.Direction)
+        if res is not None:
+            out.append((run, res[0]))
+    return out
+
+
+def _cross_point(run, c, lead_dir, max_side=mm(3000), max_angle_deg=5.0):
+    """Where a run that lies beside a lead run (parallel, within `max_side`) crosses the line
+    across the lead run at point `c`. Returns (dist along run, sideways offset) or None."""
+    rl = pipe_line(run) if is_pipe(run) else None
+    if rl is None or is_vertical(rl):
+        return None
+    u, v = _flat(lead_dir), _flat(rl.Direction)
+    if u is None or v is None or abs(u.DotProduct(v)) < math.cos(math.radians(max_angle_deg)):
+        return None
+    a = rl.GetEndPoint(0)
+    flat_len = DB.XYZ(rl.Direction.X, rl.Direction.Y, 0).DotProduct(v)
+    along = DB.XYZ(c.X - a.X, c.Y - a.Y, 0).DotProduct(v) / max(flat_len, 1e-9)
+    if along < -mm(5) or along > rl.Length + mm(5):
+        return None
+    p = a + rl.Direction * min(max(along, 0.0), rl.Length)
+    side = DB.XYZ(p.X - c.X, p.Y - c.Y, 0).GetLength()
+    if side > max_side:
+        return None
+    return min(max(along, 0.0), rl.Length), side
+
+
+def stamp(hanger, pipe, dist, center_z=None, partners=None):
+    """Remember on the support which pipe it belongs to and how far along it is
+    (and, for a multi-run trapeze, the other runs it carries)."""
     try:
         sch = _schema()
         ent = Entity(sch)
@@ -1086,6 +1239,10 @@ def stamp(hanger, pipe, dist, center_z=None):
         c = line.GetEndPoint(0) + line.Direction * dist
         data = {"pipe": pipe.UniqueId, "d": round(dist, 6), "len": round(line.Length, 6),
                 "x": round(c.X, 6), "y": round(c.Y, 6)}
+        if kind_of(pipe) != "pipe":
+            data["kind"] = kind_of(pipe)
+        if partners:
+            data["group"] = [r.UniqueId for r, _ in partners]
         if center_z is not None:
             data["z"] = round(center_z, 6)
         ent.Set[str]("Data", json.dumps(data))
@@ -1226,7 +1383,7 @@ def locate(doc, hanger, owners=None):
         low = bb.Min.Z if bb is not None else None
     box = DB.Outline(DB.XYZ(pt.X - mm(150), pt.Y - mm(150), -1e4), DB.XYZ(pt.X + mm(150), pt.Y + mm(150), 1e4))
     best = None
-    for cand in (DB.FilteredElementCollector(doc).OfCategory(DB.BuiltInCategory.OST_PipeCurves)
+    for cand in (DB.FilteredElementCollector(doc).WherePasses(run_filter(data.get("kind") or "pipe"))
                  .WhereElementIsNotElementType().WherePasses(DB.BoundingBoxIntersectsFilter(box))):
         res = fit(cand)
         if res is None:
@@ -1429,13 +1586,18 @@ class Placer(object):
             v = self.pf.get("top_extra_mm", 0)
         return mm(v or 0)
 
-    def _reach_cache_key(self, inst, size_ft):
+    def _reach_cache_key(self, inst, size_key):
         fam_name = self.pf.get("family") or inst.Symbol.Family.Name
         sym_name = DB.Element.Name.GetValue(inst.Symbol) or u""
-        return u"{}|{}|{}|{:g}".format(fam_name, sym_name, self.mount, round(to_mm(size_ft), 1))
+        if not isinstance(size_key, basestring):
+            size_key = u"{:g}".format(round(to_mm(size_key), 1))
+        return u"{}|{}|{}|{}".format(fam_name, sym_name, self.mount, size_key)
 
-    def _pipe_offset(self, r):
-        """Pipe centre relative to the family origin, in family axes (x, y, z)."""
+    def _pipe_offset(self, rx, rz=None):
+        """Run centre relative to the family origin, in family axes (x, y, z).
+        rx = half width across (with insulation), rz = half height (default rx)."""
+        if rz is None:
+            rz = rx
         pf = self.pf
         origin = pf.get("origin", "level")
         cz_k = pf.get("cz_k", 1.0 if origin == "bottom" else 0.0)
@@ -1443,12 +1605,46 @@ class Placer(object):
         def g(key, default=0.0):
             v = pf.get(key)
             return float(default if v is None else v)
-        return (g("cx_k") * r + mm(g("cx_mm")), g("cy_k") * r + mm(g("cy_mm")),
-                float(cz_k) * r + mm(g("cz_mm")))
+        return (g("cx_k") * rx + mm(g("cx_mm")), g("cy_k") * rx + mm(g("cy_mm")),
+                float(cz_k) * rz + mm(g("cz_mm")))
 
     def symmetric(self):
         ox, oy, _ = self._pipe_offset(mm(50))
         return self.mount in ("ceiling", "floor") and abs(ox) < 1e-6 and abs(oy) < 1e-6
+
+    def _rect_profile(self):
+        return bool(self.pf.get("p_width") or self.pf.get("p_height"))
+
+    def _envelope(self, pipe, dist, partners):
+        """Centre, axis frame and half sizes of what the support carries at `dist` along `pipe`:
+        the run itself, or the run and its `partners` [(run, dist), ...] (one trapeze for several
+        runs side by side). Returns (center, direction, half_w, half_h, insulation)."""
+        line = pipe_line(pipe)
+        d = line.Direction
+        center = line.GetEndPoint(0) + d * dist
+        ins = insulation(pipe) if self.around_ins else 0.0
+        w, h = outer_size(pipe)
+        if not partners:
+            return center, d, w / 2.0 + ins, h / 2.0 + ins, insulation(pipe)
+        u = _flat(d)
+        side = DB.XYZ(-u.Y, u.X, 0)
+        lo, hi = -(w / 2.0 + ins), w / 2.0 + ins
+        bot, top = center.Z - h / 2.0 - ins, center.Z + h / 2.0 + ins
+        for run, rd in partners:
+            rl = pipe_line(run)
+            if rl is None:
+                continue
+            c = rl.GetEndPoint(0) + rl.Direction * rd
+            ri = insulation(run) if self.around_ins else 0.0
+            rw, rh = outer_size(run)
+            off = (c - center).DotProduct(side)
+            lo = min(lo, off - rw / 2.0 - ri)
+            hi = max(hi, off + rw / 2.0 + ri)
+            bot = min(bot, c.Z - rh / 2.0 - ri)
+            top = max(top, c.Z + rh / 2.0 + ri)
+        mid = center + side * ((lo + hi) / 2.0)
+        mid = DB.XYZ(mid.X, mid.Y, (bot + top) / 2.0)
+        return mid, d, (hi - lo) / 2.0, (top - bot) / 2.0, 0.0
 
     # ---------------- geometry ----------------
     def _nearest_wall(self, center, dirs, r_out):
@@ -1460,16 +1656,26 @@ class Placer(object):
                 best = (dist, v, start + v * dist)
         return best
 
-    def _solve(self, pipe, dist, lvl):
+    def _solve(self, pipe, dist, lvl, partners=None):
         """Everything a support needs at `dist` along `pipe`, relative to level `lvl`.
+        `partners`: other runs carried by the same support (multi-run trapeze).
         Returns None (and records why) when it cannot be placed."""
         pf = self.pf
         line = pipe_line(pipe)
-        d = line.Direction
-        center = line.GetEndPoint(0) + d * dist
-        ins = insulation(pipe)
-        r_pipe = outer_diameter(pipe) / 2.0
-        r_out = r_pipe + (ins if self.around_ins else 0.0)
+        want = profile_kind(pf)
+        have = kind_of(pipe)
+        if have != want:
+            self.problems.append((pipe.Id, u"this support is for a {}, not a {}".format(
+                KIND_LABEL[want], KIND_LABEL.get(have, u"run"))))
+            return None
+        if not self._rect_profile() and not is_round(pipe):
+            self.problems.append((pipe.Id, u"rectangular {}: choose a support for rectangular "
+                                           u"runs".format(KIND_LABEL[have])))
+            return None
+        center, d, hw, hh, ins = self._envelope(pipe, dist, partners)
+        # hh_all: half height including the insulation even when the clamp goes round the pipe
+        hh_all = hh + (0.0 if self.around_ins or partners else insulation(pipe))
+        r_out = hh
         level_z = lvl.ProjectElevation
         Z = DB.XYZ.BasisZ
         vertical = is_vertical(line)
@@ -1482,9 +1688,18 @@ class Placer(object):
 
         # family axes in the model
         wall_pt = None
+        hang = self.mount == "riser" and bool(pf.get("riser_hang"))
         if self.mount in ("ceiling", "floor"):
             u = _flat(d)
             X = _rot2d(u, math.radians(float(pf.get("rotate", 0) or 0)))
+            Y = DB.XYZ(-X.Y, X.X, 0)
+        elif hang:
+            # riser held by a post hung from the slab: the post (family -X side) goes toward the
+            # nearest wall when there is one, so it stays out of the way
+            dirs = [DB.XYZ(math.cos(a), math.sin(a), 0) for a in
+                    [math.radians(k * 45.0) for k in range(8)]]
+            hit = self._nearest_wall(center, dirs, hw)
+            X = hit[1].Negate() if hit is not None else DB.XYZ.BasisX
             Y = DB.XYZ(-X.Y, X.X, 0)
         else:
             if self.mount == "wall":
@@ -1494,7 +1709,7 @@ class Placer(object):
             else:
                 dirs = [DB.XYZ(math.cos(a), math.sin(a), 0) for a in
                         [math.radians(k * 45.0) for k in range(8)]]
-            hit = self._nearest_wall(center, dirs, r_out)
+            hit = self._nearest_wall(center, dirs, hw)
             if hit is None:
                 self.problems.append((pipe.Id, "no wall within {:g} mm".format(to_mm(self.wall_reach))))
                 return None
@@ -1502,7 +1717,7 @@ class Placer(object):
             X = DB.XYZ(Y.Y, -Y.X, 0)
             wall_pt = hit[2]
 
-        ox, oy, oz = self._pipe_offset(r_out)
+        ox, oy, oz = self._pipe_offset(hw, hh)
         origin = center - X * ox - Y * oy - Z * oz
         if pf.get("origin") == "level" and self.mount == "ceiling":
             origin = DB.XYZ(origin.X, origin.Y, level_z)
@@ -1514,17 +1729,33 @@ class Placer(object):
             dirv = Z
             soffit = None
             if self.finder:
-                soffit = self.finder.above(DB.XYZ(center.X, center.Y, center.Z + r_pipe + ins + mm(2)))
+                # wide supports: the rods are at the sides, so look up there too (lowest wins)
+                k = hw if (partners or self._rect_profile() or pf.get("size_add_mm")) else 0.0
+                fl = _flat(d)
+                side = DB.XYZ(-fl.Y, fl.X, 0)
+                for dx in ((0.0, -k, k) if k else (0.0,)):
+                    p = center + side * dx
+                    hit = self.finder.above(DB.XYZ(p.X, p.Y, center.Z + hh_all + mm(2)))
+                    if hit is not None and (soffit is None or hit < soffit):
+                        soffit = hit
             if soffit is None:
                 found = False
                 soffit = center.Z + r_out + self.no_structure_rod
+            target = soffit + extra
+        elif hang:
+            dirv = Z
+            post = center - X * (hw + mm(pf.get("post_mm", 70) or 0))
+            soffit = self.finder.above(post) if self.finder else None
+            if soffit is None:
+                found = False
+                soffit = center.Z + self.no_structure_rod
             target = soffit + extra
         elif self.mount == "floor":
             dirv = Z.Negate()
             floor = None
             if self.finder:
-                z0 = center.Z - r_pipe - ins - mm(2)
-                k = r_out + mm(80)
+                z0 = center.Z - hh_all - mm(2)
+                k = hw + mm(80)
                 for dx, dy in ((0, 0), (k, 0), (-k, 0), (0, k), (0, -k)):
                     p = center + X * dx + Y * dy
                     hit = self.finder.below(DB.XYZ(p.X, p.Y, z0))
@@ -1539,18 +1770,29 @@ class Placer(object):
             target = wall_pt.DotProduct(Y) + extra
         reach = target - origin.DotProduct(dirv)
 
-        size = 2 * r_out if pf.get("size_is", "diameter") == "diameter" else r_out
+        size = 2 * hw if pf.get("size_is", "diameter") == "diameter" else hw
         size += mm(pf.get("size_add_mm", 0) or 0)
         values = [(pf.get("p_size"), size), (pf.get("p_ins"), ins)]
         for name in pf.get("also_size") or []:
             values.append((name, size))
+        for name, add_mm in sorted((pf.get("size_plus_mm") or {}).items()):
+            values.append((name, 2 * hw + mm(add_mm)))      # e.g. frame width = pipe + 300 mm
+        # rectangular runs (and trapezes): width and height of the duct / tray / group
+        width = 2 * hw + mm(pf.get("width_add_mm", 0) or 0)
+        height = 2 * hh + mm(pf.get("height_add_mm", 0) or 0)
+        values.append((pf.get("p_width"), width))
+        values.append((pf.get("p_height"), height))
+        for name in pf.get("also_width") or []:
+            values.append((name, width))
+        size_key = (u"{:g}".format(round(to_mm(size), 1)) if not self._rect_profile() else
+                    u"{:g}x{:g}".format(round(to_mm(width), 1), round(to_mm(height), 1)))
         for name, value_mm in sorted((pf.get("fixed_mm") or {}).items()):
             values.append((name, mm(value_mm)))
         if pf.get("origin") == "level" and self.mount == "ceiling":
             values.append((pf.get("p_center"), center.Z - level_z))
         angle = math.atan2(X.Y, X.X)
         return {"center": center, "origin": origin, "offset": origin.Z - level_z, "values": values,
-                "reach": reach, "target": target, "dirv": dirv, "size": size,
+                "reach": reach, "target": target, "dirv": dirv, "size": size, "size_key": size_key,
                 "angle": angle, "found": found}
 
     # ---------------- writing ----------------
@@ -1569,7 +1811,7 @@ class Placer(object):
         name = self._reach_param()
         if not name:
             return
-        ckey = self._reach_cache_key(inst, s["size"])
+        ckey = self._reach_cache_key(inst, s.get("size_key") or s["size"])
         over = self._over.get(ckey)
         if over is None:
             if not _set_len(inst, name, s["reach"]):
@@ -1608,15 +1850,16 @@ class Placer(object):
         DB.ElementTransformUtils.RotateElement(self.doc, inst.Id, axis, turn)
         return True
 
-    def place(self, pipe, dist):
-        """Place one support on `pipe` at `dist` (feet from its start). Returns the instance or None."""
+    def place(self, pipe, dist, partners=None):
+        """Place one support on `pipe` at `dist` (feet from its start). Returns the instance or None.
+        `partners` [(run, dist), ...]: other runs the same support carries (multi-run trapeze)."""
         doc = self.doc
         line = pipe_line(pipe)
         lvl = _level_for(doc, pipe)
         if line is None or lvl is None:
             self.problems.append((pipe.Id, "not a straight pipe or has no level"))
             return None
-        s = self._solve(pipe, dist, lvl)
+        s = self._solve(pipe, dist, lvl, partners)
         if s is None:
             return None
         o = s["origin"]
@@ -1631,18 +1874,21 @@ class Placer(object):
         except Exception:
             pass
         self._apply(inst, s)
-        stamp(inst, pipe, dist, s["center"].Z)
+        stamp(inst, pipe, dist, pipe_center_z(pipe, dist), partners)
         return inst
 
-    def adjust(self, inst, pipe, dist):
+    def adjust(self, inst, pipe, dist, partners=None):
         """Move / resize an existing support so it sits on `pipe` at `dist` again (zero extra
-        `doc.Regenerate()` when calibrated). Returns True if anything changed."""
+        `doc.Regenerate()` when calibrated). Returns True if anything changed.
+        A multi-run trapeze finds its other runs again from its record when `partners` is None."""
         doc = self.doc
         lvl = doc.GetElement(inst.LevelId) or _level_for(doc, pipe)
         if pipe_line(pipe) is None or lvl is None:
             self.problems.append((inst.Id, "pipe is not straight or support has no level"))
             return False
-        s = self._solve(pipe, dist, lvl)
+        if partners is None:
+            partners = group_partners(self.doc, pipe, dist, (read_stamp(inst) or {}).get("group"))
+        s = self._solve(pipe, dist, lvl, partners)
         if s is None:
             return False
         before = self._read(inst)
@@ -1656,7 +1902,7 @@ class Placer(object):
         exact = not self.symmetric()
         turned = self._turn_to(inst, s, exact)
         self._apply(inst, s)
-        stamp(inst, pipe, dist, s["center"].Z)
+        stamp(inst, pipe, dist, pipe_center_z(pipe, dist), partners)
         # compare with what was written: Revit may still read back old values until it regenerates
         want = dict((n, v) for n, v in s["values"] if n and n not in self.bad_params)
         want[u""] = s["offset"]
@@ -1668,7 +1914,9 @@ class Placer(object):
     def _read(self, inst):
         """{driven parameter: value} of a support; its offset from the level is under u''."""
         names = [self.pf.get(k) for k in ("p_size", "p_center", "p_ins")] + [self._reach_param()] + \
-            list(self.pf.get("also_size") or []) + list((self.pf.get("fixed_mm") or {}).keys())
+            list(self.pf.get("also_size") or []) + list((self.pf.get("fixed_mm") or {}).keys()) + \
+            [self.pf.get("p_width"), self.pf.get("p_height")] + list(self.pf.get("also_width") or []) + \
+            list((self.pf.get("size_plus_mm") or {}).keys())
         out = {}
         for name in names:
             p = inst.LookupParameter(name) if name else None
@@ -1678,9 +1926,9 @@ class Placer(object):
             inst.get_Parameter(DB.BuiltInParameter.INSTANCE_FREE_HOST_OFFSET_PARAM)
         out[u""] = off.AsDouble() if off is not None else None
         return out
-    def replace(self, old, pipe, dist):
+    def replace(self, old, pipe, dist, partners=None):
         """Place a support of this profile where `old` is, then delete `old`. Returns the new one."""
-        inst = self.place(pipe, dist)
+        inst = self.place(pipe, dist, partners)
         if inst is None:
             return None
         copy_identity(old, inst)
@@ -1701,13 +1949,15 @@ def pipe_top(pipe, dist):
 # ------------------------------------------------------------------
 # Exact point projection onto pipes (2D plans, single-line FF, sections, locked 3D)
 # ------------------------------------------------------------------
-def pipe_index(doc, view, candidate_pipes=None):
-    """Straight pipes as plain numbers, read once so every click is instant:
+def pipe_index(doc, view, candidate_pipes=None, kind="pipe"):
+    """Straight runs of `kind` as plain numbers, read once so every click is instant:
     [(pipe, (ax, ay, az), (dx, dy, dz), length, vertical?), ...].
-    `candidate_pipes` (e.g. the selected pipes) or every pipe visible in `view`."""
+    `candidate_pipes` (e.g. the selected runs) or every run of that kind visible in `view`."""
+    if candidate_pipes:
+        candidate_pipes = [p for p in candidate_pipes if is_pipe(p, kind)]
     if not candidate_pipes:
         candidate_pipes = DB.FilteredElementCollector(doc, view.Id) \
-            .OfCategory(DB.BuiltInCategory.OST_PipeCurves).WhereElementIsNotElementType()
+            .WherePasses(run_filter(kind)).WhereElementIsNotElementType()
     out = []
     for p in candidate_pipes:
         line = pipe_line(p) if is_pipe(p) else None
@@ -1920,6 +2170,74 @@ def plan_auto(pipes, edge, spacing=None, by_size=False, skip_existing=None, min_
                 continue
             plan.append((pipe, dist))
     return plan, vertical, short
+
+
+def find_partners(lead, dist, candidates, max_width=mm(1500), max_drop=mm(300)):
+    """Runs of `candidates` that one trapeze at `dist` along `lead` can carry too: same kind,
+    parallel, side by side (the whole group no wider than `max_width` centre to centre) and with
+    their bottom within `max_drop` of the lead's bottom. Returns [(run, dist along it), ...]."""
+    line = pipe_line(lead)
+    if line is None:
+        return []
+    c = line.GetEndPoint(0) + line.Direction * dist
+    kind = kind_of(lead)
+    lead_bot = c.Z - outer_diameter(lead) / 2.0 - insulation(lead)
+    u = _flat(line.Direction)
+    side_dir = DB.XYZ(-u.Y, u.X, 0)
+    found = []
+    for run in candidates:
+        if run is None or run.Id == lead.Id or kind_of(run) != kind:
+            continue
+        res = _cross_point(run, c, line.Direction, max_side=max_width)
+        if res is None:
+            continue
+        rl = pipe_line(run)
+        p = rl.GetEndPoint(0) + rl.Direction * res[0]
+        bot = p.Z - outer_diameter(run) / 2.0 - insulation(run)
+        if abs(bot - lead_bot) > max_drop:
+            continue
+        found.append((DB.XYZ(p.X - c.X, p.Y - c.Y, 0).DotProduct(side_dir), run, res[0]))
+    # keep the group within max_width: closest runs first
+    found.sort(key=lambda x: abs(x[0]))
+    lo = hi = 0.0
+    out = []
+    for off, run, d in found:
+        if max(hi, off) - min(lo, off) > max_width:
+            continue
+        lo, hi = min(lo, off), max(hi, off)
+        out.append((run, d))
+    return out
+
+
+def group_leads(runs, max_width=mm(1500)):
+    """Split selected runs into bundles of parallel runs side by side. Returns
+    [(lead run, [other runs of its bundle]), ...]; the longest run of a bundle leads it."""
+    runs = [r for r in runs if pipe_line(r) is not None]
+    runs.sort(key=lambda r: -pipe_line(r).Length)
+    used = set()
+    out = []
+    for lead in runs:
+        if id_int(lead.Id) in used:
+            continue
+        used.add(id_int(lead.Id))
+        line = pipe_line(lead)
+        mates = []
+        for r in runs:
+            if id_int(r.Id) in used or kind_of(r) != kind_of(lead):
+                continue
+            # beside the lead somewhere along it (check its middle and its ends)
+            rl = pipe_line(r)
+            for k in (0.5, 0.0, 1.0):
+                pt = rl.Evaluate(k, True)
+                proj = line.Project(pt)
+                if proj is None:
+                    continue
+                if _cross_point(r, proj.XYZPoint, line.Direction, max_side=max_width) is not None:
+                    mates.append(r)
+                    used.add(id_int(r.Id))
+                    break
+        out.append((lead, mates))
+    return out
 
 
 def _merge_intervals(intervals):
@@ -2220,3 +2538,44 @@ class ClashChecker(object):
             except Exception:
                 pass
         return sorted(out)
+
+
+def shift_off_clash(placer, checker, inst, pipe, dist, partners=None, others=(),
+                    step=mm(100), max_shift=mm(600), min_gap=mm(150), end_gap=mm(50)):
+    """Slide a clashing support along its run (100, 200 ... mm each way, nearest first) until
+    it no longer cuts into the structure or a wall. Inside an open transaction.
+    `others`: distances of the other supports on the same run (kept `min_gap` away).
+    Returns (new dist or None when it stays where it is, clash list at the end)."""
+    doc = placer.doc
+    hits = checker.hits(inst)
+    if not hits:
+        return None, []
+    line = pipe_line(pipe)
+    length = line.Length
+    lead_dir = line.Direction
+    n = int(round(max_shift / step))
+    for k in range(1, n + 1):
+        for sign in (1, -1):
+            nd = dist + sign * k * step
+            if nd < end_gap or nd > length - end_gap:
+                continue
+            if any(abs(nd - o) < min_gap for o in others):
+                continue
+            mates = None
+            if partners:
+                # the other runs must still pass under this support at the new spot
+                c = line.GetEndPoint(0) + lead_dir * nd
+                mates = []
+                for run, _ in partners:
+                    res = _cross_point(run, c, lead_dir)
+                    if res is not None:
+                        mates.append((run, res[0]))
+                if len(mates) != len(partners):
+                    continue
+            placer.adjust(inst, pipe, nd, mates or [])
+            doc.Regenerate()
+            if not checker.hits(inst):
+                return nd, []
+    placer.adjust(inst, pipe, dist, partners or [])      # nothing free: put it back
+    doc.Regenerate()
+    return None, hits
