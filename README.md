@@ -21,8 +21,11 @@ pyRevit extension for MEP work in Revit (tested on pyRevit 7 / Revit 2023-2025).
 Pipe supports placed for you, sized to the pipe and fixed to the real structure, with no clashes.
 
 **Support Generator**
+- **Continuous path**: for runs split by tees and reducers. Click the pipes one by one in order, then press **Esc**. The **starting distance** counts once, at the start of the first pipe; the **support spacing** then runs on over the fittings. A support that would land on a fitting moves back to the **fitting clearance** before it, and the spacing restarts from there.
 - **Along the pipes**: the first support at distance **A** from each pipe end, the rest evenly spread, never more than **B** apart.
-- **Click points**: click on the pipes where you want supports. Each click drops an orange marker (click it again to remove it), then press **Esc** to place them all at once.
+- **Select the point**: click the exact spots, with Revit snaps, in plans, sections, elevations and locked 3D views (in an unlocked 3D view, click on the pipe itself). Each click drops an orange marker (click it again to remove it), then press **Esc** to place them all at once.
+- Families are chosen from picture cards with a Ceiling / Floor / Wall / Riser filter; rest the mouse on a card for a large preview.
+- Pipes are only read, never changed.
 - Sized to the pipe **and its insulation**, turned across the pipe, and stamped with its pipe so running again does not double them.
 
 **Four mount types**, chosen by the family:
@@ -34,9 +37,9 @@ Pipe supports placed for you, sized to the pipe and fixed to the real structure,
 | Wall | Nearest wall beside a horizontal pipe | Bracket turned to face the wall |
 | Riser | Nearest wall around a vertical pipe | Clamp / bracket to the wall |
 
-It looks in this model **and every loaded link** (structural or architectural). Every support ends **1 mm before** the concrete, floor or wall, measured on its real 3D geometry (anchors and base plates included), so nothing clashes in Navisworks. After each run a clash check lists and selects any support that still touches structure or a wall (demolished elements are ignored).
+It looks in this model **and every loaded link** (structural or architectural). Every support ends **1 mm before** the concrete, floor or wall, measured on its real 3D geometry (anchors and base plates included), so nothing clashes in Navisworks. After each run a clash check (it can be switched off) lists and selects any support that still touches structure or a wall (demolished elements are ignored).
 
-**Re-adjust**: moved, resized, re-levelled or split a pipe? Select the pipes (or the supports) and click Re-adjust: the supports slide back onto their pipes, resize and re-fix to the structure.
+**Re-adjust**: moved, resized, re-levelled or split a pipe? Select the pipes (or the supports) and click Re-adjust: the supports go back to their saved place on their pipes (also when a support itself was dragged away), resize and re-fix to the structure.
 
 **Replace Support**: swap supports for another family in one go, at the same spots. Comments, Mark and workset are kept.
 

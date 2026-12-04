@@ -38,19 +38,20 @@ in_use = sorted(set(h.Symbol.Family.Name for h in (selected or everything)))
 values = ui.ask_choices(
     TITLE, subtitle=u"Now in use: " + u", ".join(in_use),
     groups=[hui.scope_group(selected, len(everything)),
-            {"key": "family", "label": u"Replace with", "options": hui.family_options(store, doc),
-             "value": cfg.get_option("family", u"") or store.get("last")},
-            {"key": "edit", "label": u"Family settings",
-             "options": [("no", u"Use saved settings"), ("yes", u"Check / edit the parameters first")],
-             "value": "no"},
             {"key": "hang", "label": u"Hang from (underside of concrete only)",
-             "options": [("both", u"Concrete slabs + beams"), ("floors", u"Concrete slabs only"),
-                         ("beams", u"Concrete beams only")],
-             "value": cfg.get_option("hang", "both")}],
+             "options": [("both", u"Slabs + beams"), ("floors", u"Slabs only"),
+                         ("beams", u"Beams only")],
+             "value": cfg.get_option("hang", "both")},
+            hui.family_group(store, doc, u"Replace with",
+                             cfg.get_option("family", u"") or store.get("last")),
+            {"key": "edit", "label": u"Family settings",
+             "options": [("no", u"Use saved settings"), ("yes", u"Check / edit first")],
+             "value": "no"},
+            hui.clash_group(cfg.get_option("clash", "check"))],
     fields=[{"key": "norod", "label": u"Rod if nothing is above", "unit": u"mm",
              "value": cfg.get_option("norod_mm", "1000"), "hint": u"Above the top of the pipe"}],
     note=u"Each support is rebuilt at the same spot on its pipe. Comments, Mark and workset are kept.",
-    icon=u"hanger", ok_text=u"Replace", width=760, columns=2, max_height=560)
+    icon=u"hanger", ok_text=u"Replace", width=850, columns=2, max_height=560)
 if not values:
     script.exit()
 
@@ -59,6 +60,7 @@ if profile is None:
     script.exit()
 cfg.family = profile["family"]
 cfg.hang = values["hang"]
+cfg.clash = values["clash"]
 cfg.norod_mm = "%g" % values["norod"]
 script.save_config()
 
@@ -78,44 +80,42 @@ use_floors = values["hang"] in ("both", "floors")
 use_beams = values["hang"] in ("both", "beams")
 new_ids = []
 lost = []
-group = DB.TransactionGroup(doc, TITLE)
-group.Start()
-placer = None
+# where every support belongs now (read only), to crop the search to that zone
+located = [(h,) + tuple(hg.locate(doc, h)) for h in todo]
+zone = hg.compute_work_bbox([(pipe, dist) for _, pipe, dist in located if pipe is not None])
+
+finder = hg.StructureFinder(doc, zone, use_floors, use_beams)
+placer = hg.Placer(doc, profile, symbol, finder, no_structure_rod=hg.mm(values["norod"]), store=store)
+t = DB.Transaction(doc, TITLE)
+t.Start()
 try:
     if not symbol.IsActive:
-        with revit.Transaction("Activate support type"):
-            symbol.Activate()
-    with hui.RefView(doc) as ref_view:
-        finder = hg.StructureFinder(ref_view, use_floors, use_beams, use_links=True)
-        placer = hg.Placer(doc, profile, symbol, finder, no_structure_rod=hg.mm(values["norod"]))
-        t = DB.Transaction(doc, "Replace supports")
-        t.Start()
-        with forms.ProgressBar(title="Replacing supports... ({value} of {max_value})",
-                               cancellable=True) as pb:
-            for i, h in enumerate(todo):
-                if pb.cancelled:
-                    break
-                pb.update_progress(i + 1, len(todo))
-                pipe, dist = hg.locate(doc, h)
-                if pipe is None:
-                    lost.append((h.Id, dist))
-                    continue
-                inst = placer.replace(h, pipe, dist)
-                if inst is not None:
-                    new_ids.append(inst.Id)
-        t.Commit()
-    group.Assimilate()
+        symbol.Activate()
+    with forms.ProgressBar(title="Replacing supports... ({value} of {max_value})",
+                           cancellable=True) as pb:
+        for i, (h, pipe, dist) in enumerate(located):
+            if pb.cancelled:
+                break
+            pb.update_progress(i + 1, len(todo))
+            if pipe is None:
+                lost.append((h.Id, dist))
+                continue
+            inst = placer.replace(h, pipe, dist)
+            if inst is not None:
+                new_ids.append(inst.Id)
+    t.Commit()
 except Exception as ex:
-    if group.HasStarted() and not group.HasEnded():
-        group.RollBack()
+    if t.HasStarted() and not t.HasEnded():
+        t.RollBack()
     ui.alert(TITLE, u"{}".format(ex), "error", "Nothing was changed")
     script.exit()
-
+hui.save_calibration(store, [placer])
 # ---------------------------------------------------------------
 # Result
 # ---------------------------------------------------------------
 details = []
-clashing, notes = hui.clash_details(doc, new_ids, TITLE) if new_ids else ([], [])
+check = values["clash"] == "check"
+clashing, notes = hui.clash_details(doc, new_ids, TITLE) if new_ids and check else ([], [])
 details += notes
 if already:
     details.append(u"{} support(s) already used this family.".format(already))
@@ -143,9 +143,9 @@ if not new_ids:
 elif lost or clashing or placer.problems or placer.bad_params:
     status, headline = "warning", "Replaced, with some notes"
 else:
-    status, headline = "success", "Supports replaced, no clashes"
+    status, headline = "success", "Supports replaced, no clashes" if check else "Supports replaced"
 
 ui.show_result(TITLE, status, headline,
                stats=[(str(len(new_ids)), "Replaced"), (str(len(lost)), "Left as is"),
-                      (str(len(clashing)), "Clashes"), (hui.family_label(profile)[:20], "New family")],
+                      (str(len(clashing)) if check else u"-", "Clashes"), (hui.family_label(profile)[:20], "New family")],
                details=details)

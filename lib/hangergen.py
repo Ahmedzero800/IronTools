@@ -6,15 +6,18 @@ Works with any support family through a "profile" that tells the tool which fami
 parameters to drive. See PROFILE FIELDS below.
 
 All lengths inside this module are Revit internal feet unless the name ends in _mm.
+Pipes and their levels / elevations / slopes / curves are 100% READ-ONLY references.
 """
 
 import os
 import io
 import json
 import math
+import struct
+import zlib
 
 import clr
-from System import Guid
+from System import Guid, Array
 from System.Collections.Generic import List
 from Autodesk.Revit import DB
 from Autodesk.Revit.DB.ExtensibleStorage import (Schema, SchemaBuilder, Entity, AccessLevel)
@@ -28,6 +31,13 @@ def mm(value_mm):
 
 def to_mm(value_ft):
     return float(value_ft) * MM_PER_FT
+
+
+def id_int(eid):
+    """Integer value of an ElementId across Revit 2023-2025+."""
+    if eid is None:
+        return -1
+    return int(eid.Value) if hasattr(eid, "Value") else int(eid.IntegerValue)
 
 
 # ------------------------------------------------------------------
@@ -86,20 +96,39 @@ def guess_profile(family, path, params):
 
 
 # ------------------------------------------------------------------
-# Profile storage: %APPDATA%\pyRevit\IronTools\hanger_families.json
+# Profile & calibration storage: %APPDATA%\pyRevit\IronTools\hanger_families.json
 # (outside the extension folder, so updates never wipe it)
 # ------------------------------------------------------------------
-def _store_path():
+def _appdata_root():
     root = os.path.join(os.environ.get("APPDATA", u""), u"pyRevit", u"IronTools")
     if not os.path.isdir(root):
-        os.makedirs(root)
-    return os.path.join(root, u"hanger_families.json")
+        try:
+            os.makedirs(root)
+        except Exception:
+            pass
+    return root
+
+
+def _store_path():
+    return os.path.join(_appdata_root(), u"hanger_families.json")
+
+
+def _user_previews_dir():
+    d = os.path.join(_appdata_root(), u"previews")
+    if not os.path.isdir(d):
+        try:
+            os.makedirs(d)
+        except Exception:
+            pass
+    return d
 
 
 # Ready-made settings that ship with IronTools (lib/support_profiles.json). They hold only the
 # parameter mapping, never a family file or a path: each user keeps the .rfa files in their own
 # library folder, and a built-in profile is offered only when its family can be found.
-BUILTIN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), u"support_profiles.json")
+_LIB_DIR = os.path.dirname(os.path.abspath(__file__))
+BUILTIN_FILE = os.path.join(_LIB_DIR, u"support_profiles.json")
+BUILTIN_PREVIEWS_DIR = os.path.join(_LIB_DIR, u"support_previews")
 
 
 def builtin_profiles():
@@ -128,8 +157,10 @@ def load_profiles():
         except Exception:
             data = None
     if not data or not isinstance(data, dict):
-        data = {"profiles": [], "last": u""}
+        data = {"profiles": [], "last": u"", "reach_cache": {}}
         save_profiles(data)
+    if not isinstance(data.get("reach_cache"), dict):
+        data["reach_cache"] = {}
     mine = set(p.get("family") for p in data.get("profiles", []))
     data["profiles"] = list(data.get("profiles", [])) + \
         [p for p in builtin_profiles() if p["family"] not in mine]
@@ -137,9 +168,11 @@ def load_profiles():
 
 
 def save_profiles(data):
-    """Save this PC's profiles (built-in ones are not copied into the user file)."""
+    """Save this PC's profiles and reach calibration cache (built-in profiles are not duplicated)."""
     keep = dict(data)
     keep["profiles"] = [p for p in data.get("profiles", []) if not p.get("builtin")]
+    if not isinstance(keep.get("reach_cache"), dict):
+        keep["reach_cache"] = {}
     with io.open(_store_path(), "w", encoding="utf-8") as fh:
         fh.write(u"{}".format(json.dumps(keep, indent=2, ensure_ascii=False)))
 
@@ -149,7 +182,7 @@ def family_path(store, profile):
     own = profile.get("path") or u""
     if own and os.path.isfile(own):
         return own
-    lib = store.get("library") or u""
+    lib = (store or {}).get("library") or u""
     if lib:
         cand = os.path.join(lib, profile["family"] + u".rfa")
         if os.path.isfile(cand):
@@ -159,10 +192,21 @@ def family_path(store, profile):
 
 def library_families(store):
     """Family names (without .rfa) found in the library folder."""
-    lib = store.get("library") or u""
+    lib = (store or {}).get("library") or u""
     if not lib or not os.path.isdir(lib):
         return set()
     return set(os.path.splitext(f)[0] for f in os.listdir(lib) if f.lower().endswith(u".rfa"))
+
+
+def invalidate_reach_cache(data, family_name):
+    """Remove cached geometry reach calibration entries for `family_name` when settings change."""
+    rc = data.get("reach_cache")
+    if not isinstance(rc, dict):
+        return
+    prefix = u"{}|".format(family_name)
+    for k in list(rc.keys()):
+        if k.startswith(prefix):
+            rc.pop(k, None)
 
 
 def upsert_profile(data, profile):
@@ -171,7 +215,366 @@ def upsert_profile(data, profile):
     data["profiles"] = [p for p in data.get("profiles", []) if p.get("family") != profile["family"]]
     data["profiles"].append(profile)
     data["last"] = profile["family"]
+    invalidate_reach_cache(data, profile["family"])
     save_profiles(data)
+
+
+# ------------------------------------------------------------------
+# Support preview image extraction & caching (built-in + custom .rfa)
+# ------------------------------------------------------------------
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+_CFB_SIG = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+
+def _extract_valid_png(buf):
+    """Find and CRC-verify an embedded PNG inside byte string `buf`, or return None."""
+    idx = buf.find(_PNG_SIG)
+    if idx < 0:
+        return None
+    pos = idx + 8
+    n = len(buf)
+    while pos + 12 <= n:
+        length = struct.unpack(">I", buf[pos:pos + 4])[0]
+        end_chunk = pos + 8 + length
+        if end_chunk + 4 > n:
+            return None
+        ctype = buf[pos + 4:pos + 8]
+        crc_expected = struct.unpack(">I", buf[end_chunk:end_chunk + 4])[0]
+        crc_actual = zlib.crc32(buf[pos + 4:end_chunk]) & 0xffffffff
+        if crc_actual != crc_expected:
+            return None
+        if ctype == b"IEND":
+            return buf[idx:end_chunk + 4]
+        pos = end_chunk + 4
+    return None
+
+
+def _read_cfb_preview_stream(data):
+    """Read 'RevitPreview4.0' stream from an OLE Compound File (.rfa) in pure Python (< 5 ms)."""
+    if len(data) < 512 or data[:8] != _CFB_SIG:
+        return None
+    try:
+        sec_shift, mini_shift = struct.unpack_from("<HH", data, 30)
+        sec_size = 1 << sec_shift
+        mini_size = 1 << mini_shift
+        first_dir = struct.unpack_from("<I", data, 48)[0]
+        mini_cutoff = struct.unpack_from("<I", data, 56)[0]
+        first_minifat, _ = struct.unpack_from("<II", data, 60)
+        first_difat, num_difat = struct.unpack_from("<II", data, 68)
+        difat = list(struct.unpack_from("<109I", data, 76))
+        curr = first_difat
+        per_sec = sec_size // 4
+        fmt_sec = "<" + str(per_sec) + "I"
+        for _ in range(num_difat):
+            if curr >= 0xFFFFFFFC:
+                break
+            off = (curr + 1) * sec_size
+            if off + sec_size > len(data):
+                break
+            vals = struct.unpack_from(fmt_sec, data, off)
+            difat.extend(vals[:-1])
+            curr = vals[-1]
+        fat = []
+        for s in difat:
+            if s >= 0xFFFFFFFC:
+                continue
+            off = (s + 1) * sec_size
+            if off + sec_size <= len(data):
+                fat.extend(struct.unpack_from(fmt_sec, data, off))
+
+        def read_chain(start_sec, max_len=None):
+            chunks = []
+            total = 0
+            s = start_sec
+            seen = set()
+            while s < 0xFFFFFFFC and s not in seen and s < len(fat):
+                seen.add(s)
+                off = (s + 1) * sec_size
+                chunk = data[off:off + sec_size]
+                chunks.append(chunk)
+                total += len(chunk)
+                if max_len is not None and total >= max_len:
+                    joined = b"".join(chunks)
+                    return joined[:max_len]
+                s = fat[s]
+            joined = b"".join(chunks)
+            return joined if max_len is None else joined[:max_len]
+
+        dir_bytes = read_chain(first_dir)
+        root_start, root_size = 0, 0
+        found = None
+        for off in range(0, len(dir_bytes), 128):
+            entry = dir_bytes[off:off + 128]
+            if len(entry) < 128:
+                break
+            nlen = struct.unpack_from("<H", entry, 64)[0]
+            if nlen < 2 or nlen > 64:
+                continue
+            name = entry[:nlen - 2].decode("utf-16le", "ignore")
+            etype = ord(entry[66]) if isinstance(entry[66], str) else entry[66]
+            start_sec = struct.unpack_from("<I", entry, 116)[0]
+            if sec_shift == 12:
+                size = struct.unpack_from("<Q", entry, 120)[0]
+            else:
+                size = struct.unpack_from("<I", entry, 120)[0]
+            if etype == 5:
+                root_start, root_size = start_sec, size
+            elif "preview" in name.lower():
+                found = (start_sec, size)
+        if not found:
+            return None
+        f_sec, f_size = found
+        if f_size < mini_cutoff:
+            mf_bytes = read_chain(first_minifat)
+            if not mf_bytes:
+                return None
+            minifat = struct.unpack_from("<" + str(len(mf_bytes) // 4) + "I", mf_bytes)
+            ministream = read_chain(root_start, root_size)
+            chunks = []
+            total = 0
+            s = f_sec
+            seen = set()
+            while s < 0xFFFFFFFC and s not in seen and s < len(minifat):
+                seen.add(s)
+                off = s * mini_size
+                chunk = ministream[off:off + mini_size]
+                chunks.append(chunk)
+                total += len(chunk)
+                if total >= f_size:
+                    break
+                s = minifat[s]
+            return b"".join(chunks)[:f_size]
+        return read_chain(f_sec, f_size)
+    except Exception:
+        return None
+
+
+def _style_png_for_dark_ui(png_bytes, out_path):
+    """Convert white-background Revit preview PNG to transparent cool-steel strokes for dark UI."""
+    try:
+        import System
+        clr.AddReference("System.Drawing")
+        from System.IO import MemoryStream
+        from System.Drawing import Bitmap, Color
+        from System.Drawing.Imaging import ImageFormat
+        raw_arr = System.Array[System.Byte]([System.Byte(b if isinstance(b, int) else ord(b)) for b in png_bytes])
+        ms = MemoryStream(raw_arr)
+        src = Bitmap(ms)
+        w, h = src.Width, src.Height
+        dst = Bitmap(w, h)
+        for y in range(h):
+            for x in range(w):
+                c = src.GetPixel(x, y)
+                if c.A < 10 or (c.R > 242 and c.G > 242 and c.B > 242):
+                    dst.SetPixel(x, y, Color.Transparent)
+                elif c.R < 55 and c.G < 55 and c.B < 55:
+                    # Dark wireframe/silhouette -> crisp light cool-steel on dark card
+                    dst.SetPixel(x, y, Color.FromArgb(c.A, 192, 204, 232))
+                else:
+                    dst.SetPixel(x, y, c)
+        dst.Save(out_path, ImageFormat.Png)
+        dst.Dispose()
+        src.Dispose()
+        ms.Dispose()
+        return True
+    except Exception:
+        try:
+            with open(out_path, "wb") as fh:
+                fh.write(png_bytes)
+            return True
+        except Exception:
+            return False
+
+
+def extract_rfa_preview_png(rfa_path, out_path):
+    """Extract embedded PNG preview from `.rfa` into `out_path` (< 5 ms, zero Revit API)."""
+    if not rfa_path or not os.path.isfile(rfa_path):
+        return False
+    try:
+        with open(rfa_path, "rb") as fh:
+            raw = fh.read()
+    except Exception:
+        return False
+    stream = _read_cfb_preview_stream(raw)
+    png = _extract_valid_png(stream) if stream else None
+    if png is None:
+        png = _extract_valid_png(raw)
+    if png is None:
+        return False
+    return _style_png_for_dark_ui(png, out_path)
+
+
+def render_instance_preview_png(inst, out_path, px=256):
+    """Render an isometric shaded 3D preview PNG directly from `inst` solids (transparent bg)."""
+    try:
+        clr.AddReference("System.Drawing")
+        from System.Drawing import Bitmap, Graphics, Color, SolidBrush, Pen, PointF
+        from System.Drawing.Drawing2D import SmoothingMode, PixelOffsetMode
+        from System.Drawing.Imaging import ImageFormat
+    except Exception:
+        return False
+
+    opt = DB.Options()
+    opt.DetailLevel = DB.ViewDetailLevel.Fine
+    opt.IncludeNonVisibleObjects = False
+    solids = []
+
+    def walk(geo):
+        if geo is None:
+            return
+        for g in geo:
+            if isinstance(g, DB.GeometryInstance):
+                walk(g.GetInstanceGeometry())
+            elif isinstance(g, DB.Solid) and g.Volume > 1e-9:
+                solids.append(g)
+    try:
+        walk(inst.get_Geometry(opt))
+    except Exception:
+        return False
+    if not solids:
+        return False
+
+    yaw = math.radians(-38.0)
+    pitch = math.radians(26.0)
+    rx, ry, rz = math.cos(yaw), math.sin(yaw), 0.0
+    fx = -math.sin(yaw) * math.cos(pitch)
+    fy = math.cos(yaw) * math.cos(pitch)
+    fz = -math.sin(pitch)
+    ux = -math.sin(yaw) * math.sin(pitch)
+    uy = math.cos(yaw) * math.sin(pitch)
+    uz = math.cos(pitch)
+
+    lx, ly, lz = 0.35, -0.55, 0.75
+    llen = math.sqrt(lx * lx + ly * ly + lz * lz)
+    lx, ly, lz = lx / llen, ly / llen, lz / llen
+
+    tris = []
+    umin = vmin = 1e9
+    umax = vmax = -1e9
+
+    for s in solids:
+        for face in s.Faces:
+            try:
+                mesh = face.Triangulate(0.6)
+            except Exception:
+                continue
+            n_tri = mesh.NumTriangles
+            for ti in range(n_tri):
+                tri = mesh.get_Triangle(ti)
+                p0, p1, p2 = tri.get_Vertex(0), tri.get_Vertex(1), tri.get_Vertex(2)
+                n = (p1 - p0).CrossProduct(p2 - p0)
+                nlen = n.GetLength()
+                if nlen < 1e-12:
+                    continue
+                nx, ny, nz = n.X / nlen, n.Y / nlen, n.Z / nlen
+                ndotv = -(nx * fx + ny * fy + nz * fz)
+                if ndotv < -0.05:
+                    continue
+                u0 = p0.X * rx + p0.Y * ry + p0.Z * rz
+                v0 = p0.X * ux + p0.Y * uy + p0.Z * uz
+                d0 = p0.X * fx + p0.Y * fy + p0.Z * fz
+                u1 = p1.X * rx + p1.Y * ry + p1.Z * rz
+                v1 = p1.X * ux + p1.Y * uy + p1.Z * uz
+                d1 = p1.X * fx + p1.Y * fy + p1.Z * fz
+                u2 = p2.X * rx + p2.Y * ry + p2.Z * rz
+                v2 = p2.X * ux + p2.Y * uy + p2.Z * uz
+                d2 = p2.X * fx + p2.Y * fy + p2.Z * fz
+                for u, v in ((u0, v0), (u1, v1), (u2, v2)):
+                    if u < umin:
+                        umin = u
+                    if u > umax:
+                        umax = u
+                    if v < vmin:
+                        vmin = v
+                    if v > vmax:
+                        vmax = v
+                diff = max(0.0, nx * lx + ny * ly + nz * lz)
+                rim = max(0.0, ndotv)
+                shade = min(1.0, 0.28 + 0.56 * diff + 0.20 * (rim ** 2))
+                tris.append(((d0 + d1 + d2) / 3.0, u0, v0, u1, v1, u2, v2, shade))
+
+    if not tris:
+        return False
+
+    tris.sort(key=lambda x: -x[0])
+    du = max(umax - umin, 1e-6)
+    dv = max(vmax - vmin, 1e-6)
+    pad = px * 0.10
+    scale = min((px - 2 * pad) / du, (px - 2 * pad) / dv)
+    uc = (umin + umax) * 0.5
+    vc = (vmin + vmax) * 0.5
+
+    bmp = Bitmap(px, px)
+    g = Graphics.FromImage(bmp)
+    g.SmoothingMode = SmoothingMode.AntiAlias
+    g.PixelOffsetMode = PixelOffsetMode.HighQuality
+    g.Clear(Color.Transparent)
+
+    pen_cache = {}
+    brush_cache = {}
+    for _, u0, v0, u1, v1, u2, v2, sh in tris:
+        r = int(min(255, 82 + 160 * sh))
+        gr = int(min(255, 96 + 152 * sh))
+        b = int(min(255, 138 + 117 * sh))
+        key = (r // 2, gr // 2, b // 2)
+        br = brush_cache.get(key)
+        if br is None:
+            col = Color.FromArgb(255, r, gr, b)
+            br = SolidBrush(col)
+            brush_cache[key] = br
+            pen_cache[key] = Pen(col, 0.8)
+        pts = Array[PointF]([
+            PointF(float(px * 0.5 + (u0 - uc) * scale), float(px * 0.5 - (v0 - vc) * scale)),
+            PointF(float(px * 0.5 + (u1 - uc) * scale), float(px * 0.5 - (v1 - vc) * scale)),
+            PointF(float(px * 0.5 + (u2 - uc) * scale), float(px * 0.5 - (v2 - vc) * scale)),
+        ])
+        g.FillPolygon(br, pts)
+        g.DrawPolygon(pen_cache[key], pts)
+
+    for br in brush_cache.values():
+        br.Dispose()
+    for pn in pen_cache.values():
+        pn.Dispose()
+    g.Dispose()
+    bmp.Save(out_path, ImageFormat.Png)
+    bmp.Dispose()
+    return True
+
+
+def preview_for_profile(store, profile, doc=None):
+    """Return path to a cached PNG thumbnail for `profile` (or u'' if unavailable)."""
+    fam_name = (profile or {}).get("family") or u""
+    if not fam_name:
+        return u""
+    builtin_png = os.path.join(BUILTIN_PREVIEWS_DIR, fam_name + u".png")
+    if os.path.isfile(builtin_png):
+        return builtin_png
+    user_png = os.path.join(_user_previews_dir(), fam_name + u".png")
+    if os.path.isfile(user_png):
+        return user_png
+    rfa = family_path(store, profile)
+    if rfa and extract_rfa_preview_png(rfa, user_png):
+        return user_png
+    if doc is not None:
+        try:
+            clr.AddReference("System.Drawing")
+            from System.Drawing import Size
+            from System.Drawing.Imaging import ImageFormat
+            from System.IO import MemoryStream
+            fam = find_family(doc, fam_name)
+            sym = family_symbol(doc, fam, profile.get("type") or u"") if fam else None
+            bmp = sym.GetPreviewImage(Size(256, 256)) if sym else None
+            if bmp is not None:
+                ms = MemoryStream()
+                bmp.Save(ms, ImageFormat.Png)
+                bmp.Dispose()
+                raw_bytes = bytes(bytearray(ms.ToArray()))
+                ms.Dispose()
+                if _style_png_for_dark_ui(raw_bytes, user_png):
+                    return user_png
+        except Exception:
+            pass
+    return u""
 
 
 # ------------------------------------------------------------------
@@ -244,11 +647,11 @@ def family_length_params(doc, family):
 
 
 # ------------------------------------------------------------------
-# Pipe helpers
+# Pipe helpers (100% READ-ONLY)
 # ------------------------------------------------------------------
 def is_pipe(el):
     return (el is not None and el.Category is not None
-            and el.Category.Id.IntegerValue == int(DB.BuiltInCategory.OST_PipeCurves)
+            and id_int(el.Category.Id) == int(DB.BuiltInCategory.OST_PipeCurves)
             and isinstance(getattr(el, "Location", None), DB.LocationCurve))
 
 
@@ -283,6 +686,31 @@ def insulation(pipe):
         return 0.0
 
 
+def _end_has_fitting(pipe, end_index):
+    """True when `pipe` end `end_index` (0 or 1) connects to another element (fitting, valve, etc.)."""
+    line = pipe_line(pipe)
+    if line is None:
+        return False
+    pt = line.GetEndPoint(end_index)
+    try:
+        conns = pipe.ConnectorManager.Connectors
+    except Exception:
+        return False
+    for c in conns:
+        try:
+            if (c.Origin - pt).GetLength() > mm(10):
+                continue
+            if not c.IsConnected:
+                continue
+            for rc in c.AllRefs:
+                if rc.Owner is not None and rc.Owner.Id != pipe.Id \
+                        and rc.ConnectorType != DB.ConnectorType.Logical:
+                    return True
+        except Exception:
+            pass
+    return False
+
+
 # Typical maximum support spacing for steel pipe (MSS SP-58 / SP-69, water service).
 # (largest nominal size in mm, spacing in mm)
 SPACING_BY_SIZE = [(25, 2100), (50, 3000), (80, 3700), (100, 4300), (150, 5200),
@@ -311,37 +739,116 @@ def stations(length, edge, spacing):
 
 
 # ------------------------------------------------------------------
-# Structure finder (ray straight up, host model + loaded links)
+# Tight BoundingBox + Structure finder (host model + relevant links)
 # ------------------------------------------------------------------
-REF_VIEW_NAME = u"IronTools Support Ref (temp)"
+_STRUCT_LINK_CATS = [
+    DB.BuiltInCategory.OST_Floors,
+    DB.BuiltInCategory.OST_Roofs,
+    DB.BuiltInCategory.OST_StructuralFraming,
+    DB.BuiltInCategory.OST_StructuralColumns,
+    DB.BuiltInCategory.OST_StructuralFoundation,
+    DB.BuiltInCategory.OST_Walls,
+]
 
 
-def make_ref_view(doc):
-    """Create a plain 3D view that shows every model element (used only for ray casting).
-    Call inside a transaction; delete it again with doc.Delete when done."""
-    vft = None
-    for t in DB.FilteredElementCollector(doc).OfClass(DB.ViewFamilyType):
-        if t.ViewFamily == DB.ViewFamily.ThreeDimensional:
-            vft = t
-            break
-    view = DB.View3D.CreateIsometric(doc, vft.Id)
+def compute_work_bbox(items, pad_xy=mm(3000), pad_z=mm(6500)):
+    """Tight 3D BoundingBoxXYZ around pipes, `(pipe, dist)` spots, supports, or XYZ points."""
+    if not items:
+        return None
+    pts = []
+    for item in items:
+        if item is None:
+            continue
+        if isinstance(item, DB.XYZ):
+            pts.append(item)
+        elif isinstance(item, (tuple, list)) and len(item) >= 2:
+            pipe, dist = item[0], item[1]
+            line = pipe_line(pipe) if is_pipe(pipe) else None
+            if line is not None:
+                pts.append(line.GetEndPoint(0) + line.Direction * float(dist))
+        else:
+            line = pipe_line(item) if is_pipe(item) else None
+            if line is not None:
+                pts.append(line.GetEndPoint(0))
+                pts.append(line.GetEndPoint(1))
+            else:
+                loc = getattr(item, "Location", None)
+                if isinstance(loc, DB.LocationPoint) and loc.Point is not None:
+                    pts.append(loc.Point)
+                else:
+                    bb = item.get_BoundingBox(None)
+                    if bb is not None:
+                        pts.append(bb.Min)
+                        pts.append(bb.Max)
+    if not pts:
+        return None
+    xmin = min(p.X for p in pts) - pad_xy
+    ymin = min(p.Y for p in pts) - pad_xy
+    zmin = min(p.Z for p in pts) - pad_z
+    xmax = max(p.X for p in pts) + pad_xy
+    ymax = max(p.Y for p in pts) + pad_xy
+    zmax = max(p.Z for p in pts) + pad_z
+    sbox = DB.BoundingBoxXYZ()
+    sbox.Min = DB.XYZ(xmin, ymin, zmin)
+    sbox.Max = DB.XYZ(xmax, ymax, zmax)
+    return sbox
+
+
+def _transformed_outline(bbox, inv_transform):
+    """Axis-aligned Outline in link coordinates enclosing all 8 corners of `bbox`."""
+    lo, hi = bbox.Min, bbox.Max
+    corners = [
+        DB.XYZ(x, y, z)
+        for x in (lo.X, hi.X)
+        for y in (lo.Y, hi.Y)
+        for z in (lo.Z, hi.Z)
+    ]
+    if inv_transform is not None:
+        corners = [inv_transform.OfPoint(c) for c in corners]
+    return DB.Outline(
+        DB.XYZ(min(c.X for c in corners), min(c.Y for c in corners), min(c.Z for c in corners)),
+        DB.XYZ(max(c.X for c in corners), max(c.Y for c in corners), max(c.Z for c in corners)),
+    )
+
+
+def _link_has_structure(link_inst, bbox=None):
+    """True when `link_inst` is loaded and contains structural/architectural elements in `bbox`."""
+    ld = link_inst.GetLinkDocument()
+    if ld is None:
+        return False
+    flt = DB.ElementMulticategoryFilter(List[DB.BuiltInCategory](_STRUCT_LINK_CATS))
+    col = DB.FilteredElementCollector(ld).WherePasses(flt).WhereElementIsNotElementType()
+    if bbox is not None:
+        try:
+            inv = link_inst.GetTotalTransform().Inverse
+            col = col.WherePasses(DB.BoundingBoxIntersectsFilter(_transformed_outline(bbox, inv)))
+        except Exception:
+            pass
     try:
-        view.Name = REF_VIEW_NAME
+        return col.FirstElementId() != DB.ElementId.InvalidElementId
     except Exception:
-        pass
-    try:
-        view.ViewTemplateId = DB.ElementId.InvalidElementId
-    except Exception:
-        pass
-    try:
-        view.IsSectionBoxActive = False
-    except Exception:
-        pass
-    try:
-        view.DetailLevel = DB.ViewDetailLevel.Coarse
-    except Exception:
-        pass
-    return view
+        return True
+
+
+def _read_zone(d, inv, flt, bbox):
+    """[(x0, y0, z0, x1, y1, z1, element), ...] of the elements of `d` in the work zone, in the
+    coordinates of `d`. Read once per run: asking a big link again for every support is slow."""
+    col = DB.FilteredElementCollector(d).WherePasses(flt).WhereElementIsNotElementType()
+    if bbox is not None:
+        col = col.WherePasses(DB.BoundingBoxIntersectsFilter(_transformed_outline(bbox, inv)))
+    out = []
+    for el in col:
+        b = el.get_BoundingBox(None)
+        if b is not None and _is_live(el):
+            out.append((b.Min.X, b.Min.Y, b.Min.Z, b.Max.X, b.Max.Y, b.Max.Z, el))
+    return out
+
+
+def _touching(items, lo, hi):
+    """Elements of a _read_zone list whose box touches the box lo - hi."""
+    ax, ay, az, bx, by, bz = lo.X, lo.Y, lo.Z, hi.X, hi.Y, hi.Z
+    return [i[6] for i in items if i[0] <= bx and i[3] >= ax and i[1] <= by and i[4] >= ay
+            and i[2] <= bz and i[5] >= az]
 
 
 _CONCRETE_WORDS = (u"concrete", u"beton", u"béton", u"خرسان")
@@ -365,7 +872,7 @@ def is_structural_concrete(el, d):
     Finish floors, screeds and steel joists / beams are ignored.
     `d` is the document that owns `el` (the link document for linked elements)."""
     try:
-        cat = el.Category.Id.IntegerValue
+        cat = id_int(el.Category.Id)
     except Exception:
         return False
     framing = (int(DB.BuiltInCategory.OST_StructuralFraming), int(DB.BuiltInCategory.OST_StructuralFoundation))
@@ -403,86 +910,150 @@ def is_structural_concrete(el, d):
     return False
 
 
+def _is_live(el):
+    """Not demolished and not in a secondary design option."""
+    try:
+        if el.DemolishedPhaseId != DB.ElementId.InvalidElementId:
+            return False
+    except Exception:
+        pass
+    try:
+        return el.DesignOption is None or el.DesignOption.IsPrimary
+    except Exception:
+        return True
+
+
+def _mesh_hits(mesh, o, d):
+    """Distances along the ray (o, d) to the triangles of a mesh (IFC / imported structure)."""
+    out = []
+    for i in range(mesh.NumTriangles):
+        tri = mesh.get_Triangle(i)
+        a = tri.get_Vertex(0)
+        e1, e2 = tri.get_Vertex(1) - a, tri.get_Vertex(2) - a
+        h = d.CrossProduct(e2)
+        det = e1.DotProduct(h)
+        if abs(det) < 1e-12:
+            continue
+        s = o - a
+        u = s.DotProduct(h) / det
+        if u < -1e-9 or u > 1 + 1e-9:
+            continue
+        q = s.CrossProduct(e1)
+        v = d.DotProduct(q) / det
+        if v < -1e-9 or u + v > 1 + 1e-9:
+            continue
+        out.append(e2.DotProduct(q) / det)
+    return out
+
+
 class StructureFinder(object):
-    """Finds the underside (soffit) of the nearest concrete slab / beam above a point,
-    in this model and in every loaded link (structural or architectural)."""
+    """Finds the concrete above, the floor below and the wall beside a point, in this model and
+    in loaded links. It shoots a line through the real solids of the few elements around it, so
+    it needs no 3D view and no transaction (a temporary 3D view takes 15 s+ in big models)."""
 
-    def __init__(self, view, use_floors=True, use_beams=True, use_links=True, max_up=mm(6000)):
-        cats = []
-        if use_floors:
-            cats += [DB.BuiltInCategory.OST_Floors, DB.BuiltInCategory.OST_Roofs,
-                     DB.BuiltInCategory.OST_StructuralFoundation]
-        if use_beams:
-            cats += [DB.BuiltInCategory.OST_StructuralFraming]
-        flt = DB.ElementMulticategoryFilter(List[DB.BuiltInCategory](cats))
-        self.ri = DB.ReferenceIntersector(flt, DB.FindReferenceTarget.Face, view)
-        self.ri.FindReferencesInRevitLinks = bool(use_links)
-        self.view = view
-        self.doc = view.Document
+    def __init__(self, doc, bbox=None, use_floors=True, use_beams=True, use_links=True,
+                 max_up=mm(6000)):
+        B = DB.BuiltInCategory
+        slabs = [B.OST_Floors, B.OST_Roofs, B.OST_StructuralFoundation]
+        self._above = self._filter((slabs if use_floors else []) +
+                                   ([B.OST_StructuralFraming] if use_beams else []))
+        self._floors = self._filter(slabs)
+        self._walls = self._filter([B.OST_Walls])
         self.max_up = max_up
-        self._ok = {}           # (link id, element id) -> concrete?
+        self.bbox = bbox
+        self._zone = {}         # (link id, filter) -> elements in the work zone
+        self.sources = [(doc, None, 0)]         # (document, model -> link transform, link id)
+        if use_links:
+            for li in DB.FilteredElementCollector(doc).OfClass(DB.RevitLinkInstance):
+                if _link_has_structure(li, bbox):
+                    self.sources.append((li.GetLinkDocument(), li.GetTotalTransform().Inverse,
+                                         id_int(li.Id)))
+        self.opt = DB.Options()
+        self.opt.DetailLevel = DB.ViewDetailLevel.Fine
+        self._shapes = {}       # (link id, element id) -> [solids and meshes]
+        self._concrete = {}     # (link id, element id) -> concrete?
 
-    def _element(self, ref):
-        host = self.doc.GetElement(ref.ElementId)
-        if isinstance(host, DB.RevitLinkInstance):
-            ld = host.GetLinkDocument()
-            if ld is None:
-                return None, None, None
-            return (ld.GetElement(ref.LinkedElementId), ld,
-                    (ref.ElementId.IntegerValue, ref.LinkedElementId.IntegerValue))
-        return host, self.doc, (0, ref.ElementId.IntegerValue)
+    @staticmethod
+    def _filter(cats):
+        return DB.ElementMulticategoryFilter(List[DB.BuiltInCategory](cats))
+
+    def _geometry(self, key, el):
+        out = self._shapes.get(key)
+        if out is None:
+            out = []
+
+            def walk(geo):
+                for g in geo or []:
+                    if isinstance(g, DB.GeometryInstance):
+                        walk(g.GetInstanceGeometry())
+                    elif isinstance(g, DB.Mesh) or (isinstance(g, DB.Solid) and g.Faces.Size):
+                        out.append(g)
+            try:
+                walk(el.get_Geometry(self.opt))
+            except Exception:
+                pass
+            self._shapes[key] = out
+        return out
+
+    @staticmethod
+    def _surfaces(shape, o, d, line):
+        """Distances from `o` along `d` to every surface of a solid / mesh."""
+        if isinstance(shape, DB.Mesh):
+            return _mesh_hits(shape, o, d)
+        out = []
+        try:
+            cut = shape.IntersectWithCurve(line, DB.SolidCurveIntersectionOptions())
+            for i in range(cut.SegmentCount):
+                seg = cut.GetCurveSegment(i)
+                out += [(seg.GetEndPoint(k) - o).DotProduct(d) for k in (0, 1)]
+        except Exception:               # a solid Revit cannot cut: try its faces
+            for face in shape.Faces:
+                res = clr.Reference[DB.IntersectionResultArray]()
+                if face.Intersect(line, res) == DB.SetComparisonResult.Overlap and res.Value:
+                    out += [(r.XYZPoint - o).DotProduct(d) for r in res.Value]
+        return [x for x in out if x < line.Length - 1e-7]      # the far end of the line is no surface
+
+    def _shoot(self, flt, point, direction, limit, concrete=False):
+        """Distance from `point` to the first matching surface in `direction`, or None."""
+        best = None
+        e = mm(1)
+        for d, inv, link_id in self.sources:
+            o = point if inv is None else inv.OfPoint(point)
+            v = direction if inv is None else inv.OfVector(direction)
+            end = o + v * (limit + mm(1))
+            line = DB.Line.CreateBound(o, end)
+            zone = self._zone.get((link_id, flt))
+            if zone is None:
+                zone = self._zone[(link_id, flt)] = _read_zone(d, inv, flt, self.bbox)
+            lo = DB.XYZ(min(o.X, end.X) - e, min(o.Y, end.Y) - e, min(o.Z, end.Z) - e)
+            hi = DB.XYZ(max(o.X, end.X) + e, max(o.Y, end.Y) + e, max(o.Z, end.Z) + e)
+            for el in _touching(zone, lo, hi):
+                key = (link_id, id_int(el.Id))
+                if concrete:
+                    if key not in self._concrete:
+                        self._concrete[key] = is_structural_concrete(el, d)
+                    if not self._concrete[key]:
+                        continue
+                for shape in self._geometry(key, el):
+                    for x in self._surfaces(shape, o, v, line):
+                        if 1e-6 < x <= limit and (best is None or x < best):
+                            best = x
+        return best
 
     def above(self, point):
         """Z of the concrete soffit above `point`, or None."""
-        try:
-            hits = list(self.ri.Find(point, DB.XYZ.BasisZ))
-        except Exception:
-            return None
-        for hit in sorted(hits, key=lambda h: h.Proximity):
-            if hit.Proximity <= 0:
-                continue
-            if hit.Proximity > self.max_up:
-                break
-            el, d, key = self._element(hit.GetReference())
-            if el is None:
-                continue
-            ok = self._ok.get(key)
-            if ok is None:
-                ok = is_structural_concrete(el, d)
-                self._ok[key] = ok
-            if ok:
-                return point.Z + hit.Proximity
-        return None
-
-    def _nearest(self, ri_name, cats, point, direction, limit):
-        ri = getattr(self, ri_name, None)
-        if ri is None:
-            flt = DB.ElementMulticategoryFilter(List[DB.BuiltInCategory](cats))
-            ri = DB.ReferenceIntersector(flt, DB.FindReferenceTarget.Face, self.view)
-            ri.FindReferencesInRevitLinks = True
-            setattr(self, ri_name, ri)
-        try:
-            hits = list(ri.Find(point, direction))
-        except Exception:
-            return None
-        best = None
-        for hit in hits:
-            if 0 < hit.Proximity <= limit and (best is None or hit.Proximity < best):
-                best = hit.Proximity
-        return best
+        x = self._shoot(self._above, point, DB.XYZ.BasisZ, self.max_up, concrete=True)
+        return None if x is None else point.Z + x
 
     def below(self, point, limit=mm(6000)):
         """Z of the first floor / slab / foundation surface under `point` (finish floors count:
         a post must stand on top of whatever is there), or None."""
-        dist = self._nearest("_ri_floor", [DB.BuiltInCategory.OST_Floors, DB.BuiltInCategory.OST_Roofs,
-                                           DB.BuiltInCategory.OST_StructuralFoundation],
-                             point, DB.XYZ.BasisZ.Negate(), limit)
-        return None if dist is None else point.Z - dist
+        x = self._shoot(self._floors, point, DB.XYZ.BasisZ.Negate(), limit)
+        return None if x is None else point.Z - x
 
     def wall(self, point, direction, limit=mm(2000)):
         """Distance from `point` to the first wall face in `direction` (host or links), or None."""
-        return self._nearest("_ri_wall", [DB.BuiltInCategory.OST_Walls], point, direction, limit)
-
+        return self._shoot(self._walls, point, direction, limit)
 
 # ------------------------------------------------------------------
 # Support record (extensible storage: which pipe + where along it)
@@ -508,7 +1079,10 @@ def stamp(hanger, pipe, dist, center_z=None):
     try:
         sch = _schema()
         ent = Entity(sch)
-        data = {"pipe": pipe.UniqueId, "d": round(dist, 6)}
+        line = pipe_line(pipe)
+        c = line.GetEndPoint(0) + line.Direction * dist
+        data = {"pipe": pipe.UniqueId, "d": round(dist, 6), "len": round(line.Length, 6),
+                "x": round(c.X, 6), "y": round(c.Y, 6)}
         if center_z is not None:
             data["z"] = round(center_z, 6)
         ent.Set[str]("Data", json.dumps(data))
@@ -550,13 +1124,63 @@ def existing_stations(doc):
     return out
 
 
-def locate(doc, hanger):
+def _saved_dist(pipe, data):
+    """The saved distance along the pipe, or None when the pipe changed length since (then the
+    distance no longer points at the same place)."""
+    line = pipe_line(pipe) if is_pipe(pipe) else None
+    if line is None or "d" not in data:
+        return None
+    d = float(data["d"])
+    if d < 0 or d > line.Length + mm(5):
+        return None
+    if "len" in data and abs(line.Length - float(data["len"])) > mm(5):
+        return None
+    return min(d, line.Length)
+
+
+def saved_owners(doc):
+    """Ids (int) of the supports that may go back to their saved place. A copied support carries
+    the record of the original: only the one nearest to the saved place owns it, so copies are
+    never stacked on the original."""
+    groups = {}
+    for el in all_hangers(doc):
+        data = read_stamp(el)
+        if data:
+            groups.setdefault((data.get("pipe"), data.get("d")), []).append((el, data))
+    owners = set()
+    for (uid, d), items in groups.items():
+        if len(items) > 1:
+            pipe = doc.GetElement(uid or u"")
+            line = pipe_line(pipe) if is_pipe(pipe) else None
+
+            def away(item):
+                el, data = item
+                if line is not None:
+                    c = line.GetEndPoint(0) + line.Direction * float(d or 0)
+                    x, y = c.X, c.Y
+                elif "x" in data:
+                    x, y = data["x"], data["y"]
+                else:
+                    return 0.0
+                pt = el.Location.Point
+                return (pt.X - x) ** 2 + (pt.Y - y) ** 2
+            items.sort(key=away)
+        owners.add(id_int(items[0][0].Id))
+    return owners
+
+
+def locate(doc, hanger, owners=None):
     """Find the pipe a support belongs to now and where along it, after pipes were moved,
-    stretched or split. Returns (pipe, dist) or (None, reason)."""
+    stretched or split. Returns (pipe, dist) or (None, reason).
+    With `owners` (from saved_owners) a support that was dragged away goes back to its saved
+    place; without it, or for a copy, it goes to the nearest point of the pipe."""
     data = read_stamp(hanger)
     if not data:
         return None, "not placed by Support Generator"
     pt = hanger.Location.Point
+    own = owners is not None and id_int(hanger.Id) in owners
+    if own and "x" in data:
+        pt = DB.XYZ(float(data["x"]), float(data["y"]), pt.Z)
     old_z = data.get("z")
 
     def fit(pipe):
@@ -582,6 +1206,9 @@ def locate(doc, hanger):
             # riser: keep the same height along the vertical pipe
             return pipe, min(max(float(data.get("d", 0)), 0.0), vline.Length)
     if pipe is not None:
+        dist = _saved_dist(pipe, data) if own else None
+        if dist is not None:
+            return pipe, dist
         res = fit(pipe)
         if res is not None:
             line, dist, side = res
@@ -619,9 +1246,11 @@ def locate(doc, hanger):
             best = (score, cand, min(max(dist, 0.0), line.Length))
     if best is not None:
         return best[1], best[2]
+    if own:
+        return locate(doc, hanger)      # nothing left at the saved place: try where it is now
     if pipe is None:
         return None, "its pipe was deleted"
-    return None, "its pipe moved too far away"
+    return None, "it is past the end of its pipe"
 
 
 def copy_identity(src, dst):
@@ -642,7 +1271,7 @@ def copy_identity(src, dst):
 
 
 # ------------------------------------------------------------------
-# Placement
+# Placement (writes ONLY to the support FamilyInstance — NEVER pipes)
 # ------------------------------------------------------------------
 def _set_len(el, name, value):
     if not name:
@@ -686,22 +1315,6 @@ def _level_for(doc, pipe):
 # gap kept between a support and the concrete / floor / wall it is fixed to (no clash in Navisworks)
 TOP_CLEARANCE = mm(1)
 
-# ------------------------------------------------------------------
-# MOUNT TYPES (profile["mount"])
-#   ceiling : hangs from the underside of the concrete above (rod up)
-#   floor   : stands on the floor / slab below (post down)
-#   wall    : horizontal pipe, bracket to the nearest wall at its side
-#   riser   : vertical pipe, bracket / clamp to the nearest wall around it
-# PIPE POSITION in the family (all optional, family axes, r = pipe radius incl. insulation):
-#   pipe centre = origin + (cx_k*r + cx_mm, cy_k*r + cy_mm, cz_k*r + cz_mm)
-#   "origin": "bottom" is the same as cz_k = 1, "center" is all zero, "level" puts the origin
-#   on the pipe's level and drives p_center instead.
-# FAMILY AXES: ceiling / floor -> family X along the pipe after `rotate` degrees;
-#   wall / riser -> family +Y points at the wall.
-# REACH: p_reach (or p_top) = distance from the origin to the concrete / floor / wall face
-#   along the mount direction; reach_extra_mm (or top_extra_mm) is added.
-# also_size: other parameters that take the same size value (e.g. a second clamp).
-# ------------------------------------------------------------------
 MOUNTS = ("ceiling", "floor", "wall", "riser")
 
 
@@ -720,6 +1333,8 @@ def geometry_extreme(inst, direction):
     best = [None]
 
     def walk(geo):
+        if geo is None:
+            return
         for g in geo:
             if isinstance(g, DB.GeometryInstance):
                 walk(g.GetInstanceGeometry())
@@ -762,7 +1377,7 @@ class Placer(object):
     """Places / updates supports of one profile. Use inside an open transaction."""
 
     def __init__(self, doc, profile, symbol, finder, around_insulation=True,
-                 no_structure_rod=mm(1000), wall_reach=mm(2000)):
+                 no_structure_rod=mm(1000), wall_reach=mm(2000), store=None):
         self.doc = doc
         self.pf = profile
         self.mount = mount_of(profile)
@@ -771,10 +1386,20 @@ class Placer(object):
         self.around_ins = around_insulation
         self.no_structure_rod = no_structure_rod
         self.wall_reach = wall_reach
+        self.store = store
+        self.cache_dirty = False
         self.problems = []          # (element id, message)
         self.no_structure = 0
         self.bad_params = set()
-        self._over = {}             # (type id, size mm) -> how far the geometry goes past the reach
+        self._over = {}             # cache_key -> over (in feet)
+        # Pre-load persistent reach_cache (in mm -> feet)
+        rc = (store or {}).get("reach_cache") if isinstance(store, dict) else None
+        if isinstance(rc, dict):
+            for k, v_mm in rc.items():
+                try:
+                    self._over[k] = mm(float(v_mm))
+                except Exception:
+                    pass
 
     # ---------------- profile helpers ----------------
     def _reach_param(self):
@@ -785,6 +1410,11 @@ class Placer(object):
         if v is None:
             v = self.pf.get("top_extra_mm", 0)
         return mm(v or 0)
+
+    def _reach_cache_key(self, inst, size_ft):
+        fam_name = self.pf.get("family") or inst.Symbol.Family.Name
+        sym_name = DB.Element.Name.GetValue(inst.Symbol) or u""
+        return u"{}|{}|{}|{:g}".format(fam_name, sym_name, self.mount, round(to_mm(size_ft), 1))
 
     def _pipe_offset(self, r):
         """Pipe centre relative to the family origin, in family axes (x, y, z)."""
@@ -875,8 +1505,6 @@ class Placer(object):
             dirv = Z.Negate()
             floor = None
             if self.finder:
-                # a post is wider than one ray: look down at the centre and at four points
-                # around the base, and stand on the highest surface found
                 z0 = center.Z - r_pipe - ins - mm(2)
                 k = r_out + mm(80)
                 for dx, dy in ((0, 0), (k, 0), (-k, 0), (0, k), (0, -k)):
@@ -916,15 +1544,13 @@ class Placer(object):
             self.no_structure += 1
 
     def _set_reach(self, inst, s):
-        """Set the rod / post / arm parameter so the END OF THE REAL 3D GEOMETRY (rod, anchor,
-        base plate, bracket) stops TOP_CLEARANCE before the concrete, floor or wall: nothing
-        enters it, so Navisworks finds no clash. How far a family's geometry goes past its
-        parameter is measured once per type and size and taken off."""
+        """Set the rod / post / arm parameter in a SINGLE pass when calibrated in `reach_cache`
+        (zero `doc.Regenerate()` per support). Uncalibrated sizes are measured once and cached."""
         name = self._reach_param()
         if not name:
             return
-        key = (inst.Symbol.Id.IntegerValue, round(to_mm(s["size"]), 1))
-        over = self._over.get(key)
+        ckey = self._reach_cache_key(inst, s["size"])
+        over = self._over.get(ckey)
         if over is None:
             if not _set_len(inst, name, s["reach"]):
                 self.bad_params.add(name)
@@ -934,8 +1560,20 @@ class Placer(object):
             over = (end - s["target"]) if end is not None else 0.0
             if abs(over) > mm(1000):        # the parameter does not drive that end: leave it
                 over = 0.0
-            self._over[key] = over
-        if not _set_len(inst, name, s["reach"] - over - TOP_CLEARANCE):
+            if end is not None:
+                self._over[ckey] = over
+            if end is not None and isinstance(self.store, dict):
+                self.store.setdefault("reach_cache", {})[ckey] = round(to_mm(over), 3)
+                self.cache_dirty = True
+            # Opportunistically cache a crisp 3D shaded preview for custom user families
+            fam_name = self.pf.get("family") or u""
+            if fam_name:
+                b_png = os.path.join(BUILTIN_PREVIEWS_DIR, fam_name + u".png")
+                u_png = os.path.join(_user_previews_dir(), fam_name + u".png")
+                if not os.path.isfile(b_png) and not os.path.isfile(u_png):
+                    render_instance_preview_png(inst, u_png, 256)
+        s["final_reach"] = s["reach"] - over - TOP_CLEARANCE
+        if not _set_len(inst, name, s["final_reach"]):
             self.bad_params.add(name)
 
     def _turn_to(self, inst, s, exact):
@@ -943,11 +1581,12 @@ class Placer(object):
         hand = inst.HandOrientation
         turn = _wrap(s["angle"] - math.atan2(hand.Y, hand.X))
         if abs(turn) < math.radians(0.5):
-            return
+            return False
         if not exact and abs(abs(turn) - math.pi) < math.radians(0.5):
-            return              # a symmetric clamp: 180 degrees off is as good as right
+            return False        # a symmetric clamp: 180 degrees off is as good as right
         axis = DB.Line.CreateBound(DB.XYZ(o.X, o.Y, 0), DB.XYZ(o.X, o.Y, 1))
         DB.ElementTransformUtils.RotateElement(self.doc, inst.Id, axis, turn)
+        return True
 
     def place(self, pipe, dist):
         """Place one support on `pipe` at `dist` (feet from its start). Returns the instance or None."""
@@ -967,7 +1606,6 @@ class Placer(object):
         except Exception as ex:
             self.problems.append((pipe.Id, "could not place the family: {}".format(ex)))
             return None
-        # turn first: the reach is measured on the geometry as it finally sits
         try:
             self._turn_to(inst, s, exact=True)
         except Exception:
@@ -977,8 +1615,8 @@ class Placer(object):
         return inst
 
     def adjust(self, inst, pipe, dist):
-        """Move / resize an existing support so it sits on `pipe` at `dist` again.
-        Returns True if anything changed."""
+        """Move / resize an existing support so it sits on `pipe` at `dist` again (zero extra
+        `doc.Regenerate()` when calibrated). Returns True if anything changed."""
         doc = self.doc
         lvl = doc.GetElement(inst.LevelId) or _level_for(doc, pipe)
         if pipe_line(pipe) is None or lvl is None:
@@ -987,33 +1625,39 @@ class Placer(object):
         s = self._solve(pipe, dist, lvl)
         if s is None:
             return False
-        before = self._snapshot(inst)
-        exact = not self.symmetric()
-        self._turn_to(inst, s, exact)
-        doc.Regenerate()
+        before = self._read(inst)
         o = s["origin"]
         pt = inst.Location.Point
         move = DB.XYZ(o.X - pt.X, o.Y - pt.Y, 0)
+        moved = False
         if move.GetLength() > mm(0.5):
             DB.ElementTransformUtils.MoveElement(doc, inst.Id, move)
+            moved = True
+        exact = not self.symmetric()
+        turned = self._turn_to(inst, s, exact)
         self._apply(inst, s)
         stamp(inst, pipe, dist, s["center"].Z)
-        doc.Regenerate()
-        return self._snapshot(inst) != before
+        # compare with what was written: Revit may still read back old values until it regenerates
+        want = dict((n, v) for n, v in s["values"] if n and n not in self.bad_params)
+        want[u""] = s["offset"]
+        if "final_reach" in s and self._reach_param() not in self.bad_params:
+            want[self._reach_param()] = s["final_reach"]
+        return moved or turned or any(
+            before.get(n) is None or abs(before[n] - v) > mm(0.1) for n, v in want.items())
 
-    def _snapshot(self, inst):
-        pt = inst.Location.Point
-        vals = [round(to_mm(pt.X)), round(to_mm(pt.Y)),
-                round(math.degrees(math.atan2(inst.HandOrientation.Y, inst.HandOrientation.X)))]
-        names = [self.pf.get(k) for k in ("p_size", "p_center", "p_ins")] + [self._reach_param()]
+    def _read(self, inst):
+        """{driven parameter: value} of a support; its offset from the level is under u''."""
+        names = [self.pf.get(k) for k in ("p_size", "p_center", "p_ins")] + [self._reach_param()] + \
+            list(self.pf.get("also_size") or [])
+        out = {}
         for name in names:
             p = inst.LookupParameter(name) if name else None
-            vals.append(round(to_mm(p.AsDouble()), 1) if p is not None else None)
+            if p is not None:
+                out[name] = p.AsDouble()
         off = inst.get_Parameter(DB.BuiltInParameter.INSTANCE_ELEVATION_PARAM) or \
             inst.get_Parameter(DB.BuiltInParameter.INSTANCE_FREE_HOST_OFFSET_PARAM)
-        vals.append(round(to_mm(off.AsDouble()), 1) if off is not None else None)
-        return vals
-
+        out[u""] = off.AsDouble() if off is not None else None
+        return out
     def replace(self, old, pipe, dist):
         """Place a support of this profile where `old` is, then delete `old`. Returns the new one."""
         inst = self.place(pipe, dist)
@@ -1033,6 +1677,61 @@ def pipe_top(pipe, dist):
     c = line.GetEndPoint(0) + line.Direction * dist
     return DB.XYZ(c.X, c.Y, c.Z + outer_diameter(pipe) / 2.0 + insulation(pipe))
 
+
+# ------------------------------------------------------------------
+# Exact point projection onto pipes (2D plans, single-line FF, sections, locked 3D)
+# ------------------------------------------------------------------
+def pipe_index(doc, view, candidate_pipes=None):
+    """Straight pipes as plain numbers, read once so every click is instant:
+    [(pipe, (ax, ay, az), (dx, dy, dz), length, vertical?), ...].
+    `candidate_pipes` (e.g. the selected pipes) or every pipe visible in `view`."""
+    if not candidate_pipes:
+        candidate_pipes = DB.FilteredElementCollector(doc, view.Id) \
+            .OfCategory(DB.BuiltInCategory.OST_PipeCurves).WhereElementIsNotElementType()
+    out = []
+    for p in candidate_pipes:
+        line = pipe_line(p) if is_pipe(p) else None
+        if line is None:
+            continue
+        a, d = line.GetEndPoint(0), line.Direction
+        out.append((p, (a.X, a.Y, a.Z), (d.X, d.Y, d.Z), line.Length, is_vertical(line)))
+    return out
+
+
+def project_point_to_pipes(index, view_dir, picked_pt, mount="ceiling", max_dist=mm(1500)):
+    """The pipe of `index` (see pipe_index) nearest to `picked_pt` as seen along `view_dir`.
+    When pipes overlap on screen the one closest to the viewer wins.
+    Returns `(pipe, dist)` or `(None, 'vertical' | 'none')`."""
+    v = view_dir.Normalize()
+    vx, vy, vz = v.X, v.Y, v.Z
+    px, py, pz = picked_pt.X, picked_pt.Y, picked_pt.Z
+    best = None
+    wrong = False
+    for pipe, (ax, ay, az), (dx, dy, dz), length, vertical in index:
+        wx, wy, wz = ax - px, ay - py, az - pz
+        k = wx * vx + wy * vy + wz * vz
+        wx, wy, wz = wx - k * vx, wy - k * vy, wz - k * vz
+        m = dx * vx + dy * vy + dz * vz
+        ex, ey, ez = dx - m * vx, dy - m * vy, dz - m * vz
+        e2 = ex * ex + ey * ey + ez * ez
+        if e2 > 1e-9:
+            u = min(max(-(wx * ex + wy * ey + wz * ez) / e2, 0.0), length)
+        else:                               # the pipe points at the viewer (a riser in plan)
+            u = length * 0.5
+        qx, qy, qz = wx + ex * u, wy + ey * u, wz + ez * u
+        err = math.sqrt(qx * qx + qy * qy + qz * qz)
+        if err > max_dist:
+            continue
+        if vertical != (mount == "riser"):
+            wrong = True
+            continue
+        near = (ax + dx * u) * vx + (ay + dy * u) * vy + (az + dz * u) * vz
+        score = (round(err, 2), -near)      # 0.01 ft = 3 mm: same place on screen
+        if best is None or score < best[0]:
+            best = (score, pipe, u)
+    if best is not None:
+        return best[1], best[2]
+    return None, ("vertical" if wrong else "none")
 
 # ------------------------------------------------------------------
 # Click mode: orange markers that show where supports will go.
@@ -1065,7 +1764,6 @@ def _arrow_solids(tip, size):
     head_r = size * 0.17
     shaft_r = size * 0.055
     GCU = DB.GeometryCreationUtilities
-    # cone: triangle profile revolved around the vertical axis through the tip
     prof = DB.CurveLoop()
     a = tip
     b = tip + DB.XYZ(head_r, 0, head)
@@ -1142,7 +1840,6 @@ class Markers(object):
                 pass
             ids.append(ds.Id)
         else:
-            # target circle + a short bar across the pipe, drawn in the view plane
             n = view.ViewDirection
             o = view.Origin
             p = tip - n * (tip - o).DotProduct(n)
@@ -1172,16 +1869,18 @@ class Markers(object):
                     self.doc.Delete(eid)
                 except Exception:
                     pass
+        self.items = []
 
     def spots(self):
         return [(p, d) for p, d, _ in self.items]
 
 
+# ------------------------------------------------------------------
+# Automatic per-pipe planning + Continuous Path planning (Fire Fighting runs)
+# ------------------------------------------------------------------
 def plan_auto(pipes, edge, spacing=None, by_size=False, skip_existing=None, min_gap=mm(150),
               mount="ceiling"):
-    """List of (pipe, dist) for automatic placement + counts of skipped pipes.
-    Riser supports take vertical pipes only, all other mounts horizontal / sloped pipes only.
-    `vertical` counts the pipes skipped for that reason."""
+    """List of (pipe, dist) for automatic placement + counts of skipped pipes."""
     plan = []
     vertical = short = 0
     for pipe in pipes:
@@ -1203,9 +1902,212 @@ def plan_auto(pipes, edge, spacing=None, by_size=False, skip_existing=None, min_
     return plan, vertical, short
 
 
+def _merge_intervals(intervals):
+    """Merge overlapping or touching `[a, b]` intervals (`a <= b`)."""
+    valid = [
+        [float(a), float(b)]
+        for a, b in intervals
+        if b > a + 1e-9
+    ]
+    if not valid:
+        return []
+    valid.sort(key=lambda iv: (iv[0], iv[1]))
+    merged = [valid[0]]
+    for a, b in valid[1:]:
+        if a <= merged[-1][1] + 1e-6:
+            if b > merged[-1][1]:
+                merged[-1][1] = b
+        else:
+            merged.append([a, b])
+    return merged
+
+
+def plan_continuous_path(ordered_pipes, starting_distance, spacing, fitting_clearance=mm(100),
+                         end_support=False, first_click_pt=None, skip_existing=None,
+                         min_gap=mm(150), mount="ceiling"):
+    """Plan `(pipe, local_dist)` along an ordered chain of split pipes (`P_1 .. P_n`):
+    - `starting_distance` is applied ONCE at the start of `P_1` (never restarted on `P_2..P_n`).
+    - Maintains cumulative distance `spacing` across inline Tees / Reducers / Crosses / Elbows.
+    - If a support would land inside a fitting gap or within `fitting_clearance` of a connected
+      pipe end, shifts it backward (`fitting_clearance` before the fitting) and resets `spacing`
+      from that shifted spot (falls back to `fitting_clearance` after the fitting only when
+      backward would collide with the previous support).
+    Returns `(plan, vertical_skipped, short_skipped)`."""
+    valid = []
+    vertical = short = 0
+    for p in ordered_pipes:
+        line = pipe_line(p) if is_pipe(p) else None
+        if line is None:
+            continue
+        if is_vertical(line) != (mount == "riser"):
+            vertical += 1
+            continue
+        if line.Length < mm(20):
+            short += 1
+            continue
+        valid.append((p, line))
+
+    if not valid:
+        return [], vertical, short
+
+    # 1) Orient each pipe along the path: (pipe, line, entry_idx, exit_idx, s_start, s_end)
+    segs = []
+    if len(valid) == 1:
+        p0, l0 = valid[0]
+        e0, e1 = l0.GetEndPoint(0), l0.GetEndPoint(1)
+        if first_click_pt is not None and (first_click_pt - e1).GetLength() < (first_click_pt - e0).GetLength():
+            entry_idx, exit_idx = 1, 0
+        else:
+            entry_idx, exit_idx = 0, 1
+        segs.append((p0, l0, entry_idx, exit_idx, 0.0, l0.Length))
+    else:
+        p0, l0 = valid[0]
+        p1, l1 = valid[1]
+        best_pair = None
+        for a in (0, 1):
+            for b in (0, 1):
+                d_ab = (l0.GetEndPoint(a) - l1.GetEndPoint(b)).GetLength()
+                if best_pair is None or d_ab < best_pair[0]:
+                    best_pair = (d_ab, a, b)
+        exit0 = best_pair[1]
+        entry0 = 1 - exit0
+        segs.append((p0, l0, entry0, exit0, 0.0, l0.Length))
+        prev_exit_pt = l0.GetEndPoint(exit0)
+        cum_s = l0.Length
+
+        for pk, lk in valid[1:]:
+            d0 = (lk.GetEndPoint(0) - prev_exit_pt).GetLength()
+            d1 = (lk.GetEndPoint(1) - prev_exit_pt).GetLength()
+            if d0 <= d1:
+                entry_k, exit_k, gap = 0, 1, d0
+            else:
+                entry_k, exit_k, gap = 1, 0, d1
+            s_start = cum_s + gap
+            s_end = s_start + lk.Length
+            segs.append((pk, lk, entry_k, exit_k, s_start, s_end))
+            prev_exit_pt = lk.GetEndPoint(exit_k)
+            cum_s = s_end
+
+    total_len = segs[-1][5]
+    if total_len <= 0:
+        return [], vertical, short
+
+    # 2) Build forbidden zones around every junction / fitting gap and connected outer ends
+    clr_ft = max(0.0, float(fitting_clearance))
+    raw_zones = []
+    # Outer start of Pipe 1 if connected to a fitting
+    if clr_ft > 0 and _end_has_fitting(segs[0][0], segs[0][2]):
+        raw_zones.append((0.0, min(clr_ft, total_len)))
+    # Every internal pipe-to-pipe junction (including the physical fitting body gap)
+    for i in range(len(segs) - 1):
+        z_a = max(0.0, segs[i][5] - clr_ft)
+        z_b = min(total_len, segs[i + 1][4] + clr_ft)
+        raw_zones.append((z_a, z_b))
+    # Outer end of last pipe if connected to a fitting
+    end_has_fit = _end_has_fitting(segs[-1][0], segs[-1][3])
+    if clr_ft > 0 and end_has_fit:
+        raw_zones.append((max(0.0, total_len - clr_ft), total_len))
+
+    zones = _merge_intervals(raw_zones)
+
+    def _find_zone(s):
+        """Return `(z0, z1)` if `s` is strictly inside a forbidden zone (the zones include the
+        physical fitting gaps). The zone edges themselves are valid spots."""
+        for z0, z1 in zones:
+            if z0 + 1e-6 < s < z1 - 1e-6:
+                return (z0, z1)
+        return None
+
+    def _to_pipe_spot(s):
+        """Map path coordinate `s` onto `(pipe, local_dist)`, or None if not on a pipe."""
+        if s < -1e-6 or s > total_len + 1e-6:
+            return None
+        s = min(max(s, 0.0), total_len)
+        for pk, lk, entry_k, _, s0, s1 in segs:
+            if s0 - 1e-6 <= s <= s1 + 1e-6:
+                u = min(max(s - s0, 0.0), lk.Length)
+                local_d = u if entry_k == 0 else (lk.Length - u)
+                return (pk, local_d)
+        return None
+
+    # 3) Walk the continuous path: Starting distance ONCE -> fixed spacing with reset on shift
+    s_positions = []
+    start_s = max(0.0, float(starting_distance))
+    if start_s <= total_len + 1e-6:
+        z = _find_zone(start_s)
+        if z is not None:
+            # At the very start of Pipe 1, push past the start fitting clearance
+            cand_fwd = z[1]
+            cand_bwd = z[0]
+            if cand_bwd >= mm(15) and _to_pipe_spot(cand_bwd) is not None:
+                start_s = cand_bwd
+            else:
+                start_s = cand_fwd
+        if start_s <= total_len - 1e-6 and _to_pipe_spot(start_s) is not None:
+            s_positions.append(start_s)
+
+    step = max(mm(100), float(spacing))
+    if s_positions:
+        last_s = s_positions[-1]
+        guard = 0
+        while guard < 10000:
+            guard += 1
+            cand = last_s + step
+            if cand > total_len + 1e-6:
+                break
+            z = _find_zone(cand)
+            if z is None and _to_pipe_spot(cand) is not None:
+                actual_s = cand
+            else:
+                if z is None:
+                    break
+                bwd, fwd = z[0], z[1]
+                # Primary rule: shift BACKWARD before the fitting so span <= spacing
+                if bwd >= last_s + min_gap and _to_pipe_spot(bwd) is not None and _find_zone(bwd) is None:
+                    actual_s = bwd
+                # Fallback: if backward collides with previous support (short nipple), shift forward
+                elif fwd <= total_len - 1e-6 and fwd >= last_s + min_gap \
+                        and _to_pipe_spot(fwd) is not None and _find_zone(fwd) is None:
+                    actual_s = fwd
+                else:
+                    # Advance past this zone and try continuing
+                    if fwd <= last_s + 1e-6 or fwd > total_len:
+                        break
+                    last_s = fwd
+                    continue
+            s_positions.append(actual_s)
+            # Reset spacing count from the actual placed support!
+            last_s = actual_s
+
+    # 4) Optional extra support near the end of the last pipe
+    if end_support and total_len > 0:
+        end_margin = max(float(starting_distance), clr_ft if end_has_fit else 0.0)
+        end_s = total_len - end_margin
+        if end_s > 0:
+            z = _find_zone(end_s)
+            if z is not None:
+                end_s = z[0]
+            prev_s = s_positions[-1] if s_positions else -1e9
+            if end_s >= prev_s + min_gap and _to_pipe_spot(end_s) is not None and _find_zone(end_s) is None:
+                s_positions.append(end_s)
+
+    # 5) Convert to `(pipe, local_dist)` and filter out spots already supported
+    plan = []
+    for s in s_positions:
+        spot = _to_pipe_spot(s)
+        if spot is None:
+            continue
+        pipe, local_d = spot
+        taken = (skip_existing or {}).get(pipe.UniqueId, [])
+        if any(abs(local_d - t) < min_gap for t in taken):
+            continue
+        plan.append((pipe, local_d))
+
+    return plan, vertical, short
+
+
 # ------------------------------------------------------------------
-# Clash check (like a Navisworks hard clash): do the real 3D solids of a support
-# intersect floors, roofs, beams, columns, foundations or walls in this model or a link?
+# Fast Clash check (pre-filtered by work zone + support BoundingBox first)
 # ------------------------------------------------------------------
 CLASH_CATS = [DB.BuiltInCategory.OST_Floors, DB.BuiltInCategory.OST_Roofs,
               DB.BuiltInCategory.OST_StructuralFraming, DB.BuiltInCategory.OST_StructuralColumns,
@@ -1218,6 +2120,8 @@ def _solids(inst):
     out = []
 
     def walk(g):
+        if g is None:
+            return
         for x in g:
             if isinstance(x, DB.GeometryInstance):
                 walk(x.GetInstanceGeometry())
@@ -1231,44 +2135,56 @@ def _solids(inst):
 
 
 class ClashChecker(object):
-    def __init__(self, doc):
+    def __init__(self, doc, bbox=None):
         self.doc = doc
         self.flt = DB.ElementMulticategoryFilter(List[DB.BuiltInCategory](CLASH_CATS))
+        self.bbox = bbox
+        self._zone = {}
         self.targets = [(doc, None, u"this model")]
         for li in DB.FilteredElementCollector(doc).OfClass(DB.RevitLinkInstance):
-            ld = li.GetLinkDocument()
-            if ld is not None:
-                self.targets.append((ld, li.GetTotalTransform().Inverse, ld.Title))
+            if _link_has_structure(li, bbox):
+                ld = li.GetLinkDocument()
+                if ld is not None:
+                    self.targets.append((ld, li.GetTotalTransform().Inverse, ld.Title))
 
     def hits(self, inst):
         """['<model>: <category> <type>', ...] for everything the support cuts into."""
-        out = set()
-        ss = _solids(inst)
-        if not ss:
-            return []
         bb = inst.get_BoundingBox(None)
-        for d, inv, name in self.targets:
-            for s in ss:
-                try:
+        if bb is None:
+            return []
+        # Shrink overall bbox by 0.3 mm to ignore pure grazing and quickly find candidate elements
+        eps = mm(0.3)
+        if bb.Max.X - bb.Min.X <= 2 * eps or bb.Max.Y - bb.Min.Y <= 2 * eps or bb.Max.Z - bb.Min.Z <= 2 * eps:
+            shrunk = bb
+        else:
+            shrunk = DB.BoundingBoxXYZ()
+            shrunk.Min = DB.XYZ(bb.Min.X + eps, bb.Min.Y + eps, bb.Min.Z + eps)
+            shrunk.Max = DB.XYZ(bb.Max.X - eps, bb.Max.Y - eps, bb.Max.Z - eps)
+
+        out = set()
+        ss = None   # lazy: only extract 3D solids if a structural element's bbox actually overlaps!
+        for ti, (d, inv, name) in enumerate(self.targets):
+            try:
+                if ti not in self._zone:
+                    self._zone[ti] = _read_zone(d, inv, self.flt, self.bbox)
+                box = _transformed_outline(shrunk, inv)
+                cands = [el.Id for el in _touching(self._zone[ti], box.MinimumPoint, box.MaximumPoint)
+                         if inv is not None or el.Id != inst.Id]
+                if not cands:
+                    continue
+                if ss is None:
+                    ss = _solids(inst)
+                    if not ss:
+                        return []
+                cand_list = List[DB.ElementId](cands)
+                for s in ss:
                     local = s if inv is None else DB.SolidUtils.CreateTransformed(s, inv)
-                    col = DB.FilteredElementCollector(d).WherePasses(self.flt)
-                    if bb is not None:
-                        lo = bb.Min if inv is None else inv.OfPoint(bb.Min)
-                        hi = bb.Max if inv is None else inv.OfPoint(bb.Max)
-                        box = DB.Outline(DB.XYZ(min(lo.X, hi.X), min(lo.Y, hi.Y), min(lo.Z, hi.Z)),
-                                         DB.XYZ(max(lo.X, hi.X), max(lo.Y, hi.Y), max(lo.Z, hi.Z)))
-                        col = col.WherePasses(DB.BoundingBoxIntersectsFilter(box))
-                    col = col.WherePasses(DB.ElementIntersectsSolidFilter(local))
-                    for el in col:
-                        if d is self.doc and el.Id == inst.Id:
-                            continue
-                        # demolished elements are not in the finished building (nor in Navisworks)
-                        dem = el.get_Parameter(DB.BuiltInParameter.PHASE_DEMOLISHED)
-                        if dem is not None and dem.AsElementId() != DB.ElementId.InvalidElementId:
-                            continue
+                    for el in DB.FilteredElementCollector(d, cand_list) \
+                            .WherePasses(DB.ElementIntersectsSolidFilter(local)):
+
                         t = d.GetElement(el.GetTypeId())
                         out.add(u"{}: {} {}".format(name, el.Category.Name,
                                                     DB.Element.Name.GetValue(t) if t else u""))
-                except Exception:
-                    pass
+            except Exception:
+                pass
         return sorted(out)

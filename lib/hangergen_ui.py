@@ -3,7 +3,9 @@
 which family parameters the tool drives."""
 
 import os
-from pyrevit import revit, forms
+from pyrevit import revit, forms, DB
+from Autodesk.Revit.UI.Selection import ISelectionFilter, ObjectType, ObjectSnapTypes
+from Autodesk.Revit.Exceptions import OperationCanceledException
 import irontools_ui as ui
 import hangergen as hg
 
@@ -126,21 +128,31 @@ def _available(doc, store, profile, in_library, in_project):
     return profile["family"] in in_project or profile["family"] in in_library
 
 
-def family_options(store, doc=None):
-    order = {"ceiling": 0, "floor": 1, "wall": 2, "riser": 3}
+MOUNT_TIP = {"ceiling": u"Ceiling support: hangs from the concrete slab / beam above.",
+             "floor": u"Floor support: stands on the floor below.",
+             "wall": u"Wall support: fixed to the nearest wall beside a horizontal pipe.",
+             "riser": u"Riser support: fixes a vertical pipe to the nearest wall."}
+
+
+def family_group(store, doc, label, value, key="family"):
+    """The picture gallery to choose a support family (cards + mount filter + library chips)."""
     in_library = hg.library_families(store)
-    in_project = set()
-    if doc is not None:
-        from pyrevit import DB
-        in_project = set(f.Name for f in DB.FilteredElementCollector(doc).OfClass(DB.Family))
+    in_project = set(f.Name for f in DB.FilteredElementCollector(doc).OfClass(DB.Family))
     profiles = [p for p in store.get("profiles", [])
                 if not p.get("hidden") and _available(doc, store, p, in_library, in_project)]
-    profiles.sort(key=lambda p: (order.get(hg.mount_of(p), 9), family_label(p).lower()))
+    profiles.sort(key=lambda p: (hg.MOUNTS.index(hg.mount_of(p)), family_label(p).lower()))
+    cards = []
+    for p in profiles:
+        mount = hg.mount_of(p)
+        cards.append({"value": p["family"], "text": p.get("label") or p["family"],
+                      "badge": MOUNT_LABEL[mount], "tag": mount, "title": p["family"],
+                      "tip": MOUNT_TIP[mount], "image": hg.preview_for_profile(store, p, doc)})
     lib = store.get("library") or u""
     lib_text = u"Library folder..." if not lib else u"Library: " + os.path.basename(lib.rstrip(u"\\/"))
-    return [(p["family"], family_label(p)) for p in profiles] + \
-        [(ADD, u"+ Add family..."), (LIBRARY, lib_text)]
-
+    used = set(c["tag"] for c in cards)
+    return {"key": key, "label": label, "cards": cards, "value": value,
+            "filters": [(m, MOUNT_LABEL[m]) for m in hg.MOUNTS if m in used],
+            "options": [(ADD, u"+ Add family..."), (LIBRARY, lib_text)]}
 
 def set_library(store):
     """Choose the folder that holds the support .rfa files. Returns True if one was set."""
@@ -192,23 +204,43 @@ def resolve_family(doc, store, choice, edit=False):
     if symbol is None:
         ui.alert(TITLE, "The support family has no type.", "error")
         return None, None
-    # one type per support family: drop the other (unused) types
-    if len(list(family.GetFamilySymbolIds())) > 1:
+    # one type per support family: drop the other (unused) types. Types that are in use stay, so
+    # remember how many are left and do not look for them again on every run.
+    count = family.GetFamilySymbolIds().Count
+    checked = store.setdefault("types_checked", {})
+    ckey = u"{}|{}".format(doc.Title, family.Name)
+    if count > 1 and checked.get(ckey) != count:
         with revit.Transaction("Keep one support type"):
             hg.keep_one_type(doc, family, symbol)
+        checked[ckey] = family.GetFamilySymbolIds().Count
+        hg.save_profiles(store)
     return profile, symbol
+
+
+def save_calibration(store, placers):
+    """Keep the measured rod / post calibration of new families, so the next run is single-pass."""
+    if any(p is not None and p.cache_dirty for p in placers):
+        try:
+            hg.save_profiles(store)
+        except Exception:
+            pass
+
+
+def clash_group(value):
+    """Chip group: check the new supports against the structure or not."""
+    return {"key": "clash", "label": u"Clash check after placing",
+            "options": [("check", u"Check clashes"), ("fast", u"Fast (skip)")], "value": value}
 
 
 def clash_details(doc, ids, title):
     """Run the clash check on new / changed supports. Returns (clashing ids, note lines)
     and lists them in the pyRevit output window."""
     from pyrevit import script
-    checker = hg.ClashChecker(doc)
+    els = [el for el in [doc.GetElement(i) for i in ids] if el is not None]
+    checker = hg.ClashChecker(doc, hg.compute_work_bbox(els))
     bad = []
-    for eid in ids:
-        el = doc.GetElement(eid)
-        if el is None:
-            continue
+    for el in els:
+        eid = el.Id
         h = checker.hits(el)
         if h:
             bad.append((eid, h))
@@ -229,21 +261,18 @@ def hangers_from_selection(doc, uidoc):
     out = {}
     for el in picked:
         if hg.read_stamp(el):
-            out[el.Id.IntegerValue] = el
+            out[hg.id_int(el.Id)] = el
     pipe_uids = set(el.UniqueId for el in picked if hg.is_pipe(el))
     if pipe_uids:
         for h in hg.all_hangers(doc):
             data = hg.read_stamp(h) or {}
             if data.get("pipe") in pipe_uids:
-                out[h.Id.IntegerValue] = h
+                out[hg.id_int(h.Id)] = h
     return list(out.values())
 
 
 def pick_hangers(doc, uidoc, prompt):
     """Let the user pick supports (only ones placed by the tool can be picked)."""
-    from Autodesk.Revit.UI.Selection import ISelectionFilter, ObjectType
-    from Autodesk.Revit.Exceptions import OperationCanceledException
-
     class _F(ISelectionFilter):
         def AllowElement(self, element):
             return hg.read_stamp(element) is not None
@@ -279,37 +308,155 @@ def hangers_for_scope(doc, uidoc, scope, selected, prompt):
 def select_ids(uidoc, ids):
     try:
         from System.Collections.Generic import List
-        from pyrevit import DB
         uidoc.Selection.SetElementIds(List[DB.ElementId](list(ids)))
     except Exception:
         pass
 
 
-class RefView(object):
-    """Context: a temporary 3D view used to find the structure (deleted on exit).
-    Use inside a TransactionGroup."""
+# ------------------------------------------------------------------
+# Picking on screen. Everything drawn while picking (orange markers, pipe colours, work plane)
+# lives in a TransactionGroup that is rolled back: nothing of it stays in the model.
+# ------------------------------------------------------------------
+class _PipeFilter(ISelectionFilter):
+    def AllowElement(self, element):
+        return hg.is_pipe(element)
 
-    def __init__(self, doc):
-        self.doc = doc
-        self.view = None
+    def AllowReference(self, reference, point):
+        return True
 
-    def __enter__(self):
-        from pyrevit import DB
-        t = DB.Transaction(self.doc, "Support reference view")
-        t.Start()
-        self.view = hg.make_ref_view(self.doc)
+
+def pick_pipes(doc, uidoc, prompt):
+    """Pick several pipes, then Finish. [] when cancelled."""
+    try:
+        return [doc.GetElement(r) for r in
+                uidoc.Selection.PickObjects(ObjectType.Element, _PipeFilter(), prompt)]
+    except OperationCanceledException:
+        return []
+
+
+def _run(doc, name, action):
+    t = DB.Transaction(doc, name)
+    t.Start()
+    try:
+        out = action()
         t.Commit()
-        return self.view
+        return out
+    except Exception:
+        if t.HasStarted() and not t.HasEnded():
+            t.RollBack()
+        raise
 
-    def __exit__(self, *args):
-        from pyrevit import DB
-        if self.view is None:
-            return False
-        t = DB.Transaction(self.doc, "Remove support reference view")
-        t.Start()
-        try:
-            self.doc.Delete(self.view.Id)
-        except Exception:
-            pass
-        t.Commit()
-        return False
+
+def pick_path(doc, uidoc, mount):
+    """Continuous path: click the pipes one by one, in order. Clicking the last one again takes
+    it back; Esc = done. Returns ([pipes], point of the first click)."""
+    view = uidoc.ActiveView
+    ogs = DB.OverrideGraphicSettings()
+    ogs.SetProjectionLineColor(DB.Color(*hg.MARKER_RGB))
+    ogs.SetProjectionLineWeight(8)
+    ids, before, first_pt = [], {}, None
+    note = u""
+    group = DB.TransactionGroup(doc, "Pick path")
+    group.Start()
+    try:
+        while True:
+            prompt = (u"Continuous path: {}click pipe {} of the path, in order ({} picked). Click the "
+                      u"last one again to undo it. Esc = place the supports".format(
+                          note, len(ids) + 1, len(ids)))
+            note = u""
+            try:
+                ref = uidoc.Selection.PickObject(ObjectType.Element, _PipeFilter(), prompt)
+            except OperationCanceledException:
+                break
+            pipe = doc.GetElement(ref)
+            line = hg.pipe_line(pipe)
+            if line is None or hg.is_vertical(line) != (mount == "riser"):
+                note = u"[that pipe is {} - not for this support] ".format(
+                    u"not straight" if line is None else
+                    u"horizontal" if mount == "riser" else u"vertical")
+                continue
+            if ids and pipe.Id == ids[-1]:
+                ids.pop()
+                settings = before[hg.id_int(pipe.Id)]
+            elif pipe.Id in ids:
+                note = u"[already in the path] "
+                continue
+            else:
+                if not ids:
+                    first_pt = ref.GlobalPoint
+                ids.append(pipe.Id)
+                before[hg.id_int(pipe.Id)] = view.GetElementOverrides(pipe.Id)
+                settings = ogs
+            try:
+                _run(doc, "Show path", lambda: view.SetElementOverrides(pipe.Id, settings))
+            except Exception:
+                pass                # this view cannot be coloured: picking still works
+    finally:
+        group.RollBack()
+    return [doc.GetElement(i) for i in ids], first_pt
+
+
+def _needs_element_pick(view):
+    """Free-turning or perspective 3D views: points are picked on the pipe itself."""
+    return isinstance(view, DB.View3D) and (view.IsPerspective or not view.IsLocked)
+
+
+def _set_work_plane(doc, view):
+    """PickPoint needs a work plane facing the screen."""
+    plane = DB.Plane.CreateByNormalAndOrigin(view.ViewDirection, view.Origin)
+    view.SketchPlane = DB.SketchPlane.Create(doc, plane)
+
+
+def pick_spots(doc, uidoc, mount, candidates=None):
+    """Select the point: every click (with object snaps) drops an orange marker on the nearest
+    pipe; clicking a marker again removes it; Esc = done. Returns [(pipe, dist), ...]."""
+    view = uidoc.ActiveView
+    on_element = _needs_element_pick(view)
+    snaps = (ObjectSnapTypes.Endpoints | ObjectSnapTypes.Midpoints | ObjectSnapTypes.Nearest |
+             ObjectSnapTypes.Intersections | ObjectSnapTypes.Centers | ObjectSnapTypes.Perpendicular |
+             ObjectSnapTypes.Points)
+    spots = []
+    note = u""
+    group = DB.TransactionGroup(doc, "Mark support spots")
+    group.Start()
+    try:
+        index = None
+        if not on_element:
+            index = hg.pipe_index(doc, view, candidates)
+            try:
+                _run(doc, "Work plane", lambda: _set_work_plane(doc, view))
+            except Exception:
+                if view.SketchPlane is None:
+                    on_element = True       # this view takes no work plane
+        markers = _run(doc, "Markers", lambda: hg.Markers(doc, view))
+        while True:
+            prompt = (u"Select the point: {}click where you want a support ({} marked). Click a mark "
+                      u"again to remove it. Esc = place them".format(note, len(markers.items)))
+            note = u""
+            try:
+                if on_element:
+                    ref = uidoc.Selection.PickObject(ObjectType.PointOnElement, _PipeFilter(), prompt)
+                    pipe = doc.GetElement(ref)
+                    line = hg.pipe_line(pipe)
+                    if line is None:
+                        continue
+                    if hg.is_vertical(line) != (mount == "riser"):
+                        pipe, dist = None, "vertical"
+                    else:
+                        res = line.Project(ref.GlobalPoint)
+                        dist = (res.XYZPoint - line.GetEndPoint(0)).GetLength()
+                else:
+                    pt = uidoc.Selection.PickPoint(snaps, prompt)
+                    pipe, dist = hg.project_point_to_pipes(index, view.ViewDirection, pt, mount)
+            except OperationCanceledException:
+                break
+            if pipe is None:
+                note = (u"[no pipe near that point] " if dist == "none" else
+                        u"[that pipe is {} - not for this support] ".format(
+                            u"horizontal" if mount == "riser" else u"vertical"))
+                continue
+            _run(doc, "Mark support spot", lambda: markers.toggle(pipe, dist))
+        spots = [(p.Id, d) for p, d in markers.spots()]
+    finally:
+        group.RollBack()
+    return [(doc.GetElement(i), d) for i, d in spots]

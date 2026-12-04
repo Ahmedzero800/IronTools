@@ -448,57 +448,164 @@ _DARK_SCROLL = u"""<ScrollViewer.Resources><Style TargetType="ScrollBar">
   </ControlTemplate></Setter.Value></Setter></Style></ScrollViewer.Resources>"""
 
 
+_CARD_STYLE = u"""<Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" TargetType="RadioButton">
+  <Setter Property="Cursor" Value="Hand"/>
+  <Setter Property="Margin" Value="0,0,8,8"/>
+  <Setter Property="Width" Value="92"/>
+  <Setter Property="Height" Value="116"/>
+  <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
+    <Border x:Name="bd" CornerRadius="12" Background="#101A2E" BorderBrush="#26324D"
+            BorderThickness="2" Padding="4,5,4,4">
+      <ContentPresenter/>
+    </Border>
+    <ControlTemplate.Triggers>
+      <Trigger Property="IsMouseOver" Value="True">
+        <Setter TargetName="bd" Property="Background" Value="#1B2745"/>
+        <Setter TargetName="bd" Property="BorderBrush" Value="#5B47C9"/>
+      </Trigger>
+      <Trigger Property="IsChecked" Value="True">
+        <Setter TargetName="bd" Property="Background" Value="#2A2158"/>
+        <Setter TargetName="bd" Property="BorderBrush" Value="#A06CFB"/>
+      </Trigger>
+    </ControlTemplate.Triggers>
+  </ControlTemplate></Setter.Value></Setter>
+</Style>"""
+
+_NS = (u'xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" '
+       u'xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"')
+
+
+def _load_image(path):
+    """Bitmap of a picture file (the file is not kept open), or None."""
+    if not path:
+        return None
+    try:
+        from System import Uri
+        from System.Windows.Media.Imaging import BitmapImage, BitmapCacheOption, BitmapCreateOptions
+        bmp = BitmapImage()
+        bmp.BeginInit()
+        bmp.CacheOption = BitmapCacheOption.OnLoad
+        bmp.CreateOptions = BitmapCreateOptions.IgnoreImageCache
+        bmp.UriSource = Uri(path)
+        bmp.EndInit()
+        bmp.Freeze()
+        return bmp
+    except Exception:
+        return None
+
+
+def _picture_xaml(size):
+    """Picture slot: the image, over a plain hanger drawing used when there is no image."""
+    return (u'<Grid Width="{s}" Height="{s}" HorizontalAlignment="Center">'
+            u'<Viewbox x:Name="Blank" Margin="{m}"><Canvas Width="52" Height="52">'
+            u'<Path Data="{d}" Stroke="#52607F" StrokeThickness="2.6" StrokeStartLineCap="Round" '
+            u'StrokeEndLineCap="Round" StrokeLineJoin="Round"/></Canvas></Viewbox>'
+            u'<Image x:Name="Pic" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>'
+            u'</Grid>').format(s=size, m=size // 6, d=STATUS["hanger"]["path"])
+
+
+def _set_picture(root, bmp):
+    if bmp is not None:
+        root.FindName("Pic").Source = bmp
+        root.FindName("Blank").Visibility = Visibility.Collapsed
+
+
+def _gallery_card(opt, style, group_name):
+    """One picture card (RadioButton) with a large preview when the mouse rests on it."""
+    from System.Windows.Controls import RadioButton, ToolTip, ToolTipService
+    bmp = _load_image(opt.get("image"))
+    card = XamlReader.Parse(
+        u'<StackPanel {ns}>{pic}<TextBlock Text="{t}" Foreground="#E6EAF4" FontSize="11.5" '
+        u'TextAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,3,0,0"/>'
+        u'<TextBlock Text="{b}" Foreground="#8B7BD8" FontSize="10" TextAlignment="Center"/>'
+        u'</StackPanel>'.format(ns=_NS, pic=_picture_xaml(68), t=_esc(opt["text"]),
+                                b=_esc(opt.get("badge", u""))))
+    _set_picture(card, bmp)
+    rb = RadioButton()
+    rb.Style = style
+    rb.GroupName = group_name
+    rb.Content = card
+
+    tip_body = XamlReader.Parse(
+        u'<Border {ns} CornerRadius="16" Background="#151F35" BorderBrush="#5B47C9" '
+        u'BorderThickness="1.3" Padding="16,14"><StackPanel Width="210">{pic}'
+        u'<TextBlock Text="{t}" Foreground="White" FontSize="13.5" FontWeight="SemiBold" '
+        u'TextWrapping="Wrap" Margin="0,8,0,0"/><TextBlock Text="{d}" Foreground="#9AA6C1" '
+        u'FontSize="12" TextWrapping="Wrap" Margin="0,3,0,0"/></StackPanel></Border>'
+        .format(ns=_NS, pic=_picture_xaml(200), t=_esc(opt.get("title") or opt["text"]),
+                d=_esc(opt.get("tip", u""))))
+    _set_picture(tip_body, bmp)
+    tip = ToolTip()
+    tip.Content = tip_body
+    tip.Padding = Thickness(0)
+    tip.BorderThickness = Thickness(0)
+    from System.Windows.Media import Brushes
+    tip.Background = Brushes.Transparent
+    rb.ToolTip = tip
+    ToolTipService.SetInitialShowDelay(rb, 350)
+    ToolTipService.SetShowDuration(rb, 60000)
+    return rb
+
+
 def ask_choices(title, subtitle=u"", groups=None, fields=None, rows=None, note=u"",
                 icon=u"tag", ok_text=u"OK", width=460, columns=1, max_height=430):
     """Dark dialog with groups of single-choice chips. Returns a dict, or None if cancelled.
 
     groups : list of dicts {key, label, options: [(value, text), ...], value (opt)}
              -> result[key] = the chosen value (any Python object)
+             A picture gallery (full width) when the group has "cards":
+             cards   : [{value, text, badge, image, tag, title, tip}, ...]
+             filters : [(tag, text), ...] buttons above the cards that show one tag only
+             options : extra chips under the cards (same single choice as the cards)
     fields : list of dicts {key, label, value, unit (opt), hint (opt)}
              -> result[key] = float (dialog stays open until every field is a number)
+    Any group / field can have "show_for": (other group key, [values]): it is only shown while
+    that other group has one of those values.
     columns: show the group cards in this many columns (wide dialogs)
     """
     groups = groups or []
     fields = fields or []
     columns = max(1, int(columns or 1))
 
-    # --- chip groups (each group is its own card) ---
+    # --- groups (each group is its own card; _arrange puts the visible ones in the grid) ---
     group_parts = []
     for gi, grp in enumerate(groups):
-        col = gi % columns
-        left = u"0" if col == 0 else u"6"
-        right = u"0" if col == columns - 1 else u"6"
-        top = u"0" if gi < columns else u"12"
+        inner = u'<WrapPanel x:Name="G_{}"/>'.format(gi)
+        if grp.get("cards"):
+            inner = (u'<WrapPanel x:Name="GF_{gi}"/><ScrollViewer MaxHeight="252" Margin="0,2,0,6" '
+                     u'VerticalScrollBarVisibility="Auto">{sb}<WrapPanel x:Name="GC_{gi}"/>'
+                     u'</ScrollViewer>'.format(gi=gi, sb=_DARK_SCROLL)) + inner
         group_parts.append(
-            u'<Border Grid.Row="{row}" Grid.Column="{col}" Margin="{l},{top},{r},0" CornerRadius="16" '
-            u'Background="#151F35" Padding="18,14,10,6">'
-            u'<StackPanel><TextBlock Text="{label}" Foreground="#C8D0E2" FontSize="13" Margin="0,0,0,10" '
-            u'TextWrapping="Wrap"/><WrapPanel x:Name="G_{gi}"/></StackPanel></Border>'
-            .format(row=gi // columns, col=col, l=left, r=right, top=top,
-                    label=_esc(grp["label"]), gi=gi))
+            u'<Border x:Name="GB_{gi}" CornerRadius="16" Background="#151F35" Padding="18,14,10,6">'
+            u'<StackPanel><TextBlock Foreground="#C8D0E2" FontSize="13" Margin="0,0,0,10" '
+            u'TextWrapping="Wrap"><Run Text="{label}"/><Run x:Name="GS_{gi}" Text="" '
+            u'Foreground="#A06CFB" FontWeight="SemiBold"/></TextBlock>{inner}</StackPanel></Border>'
+            .format(gi=gi, label=_esc(grp["label"]), inner=inner))
     groups_xaml = u""
     if group_parts:
-        n_rows = (len(groups) + columns - 1) // columns
-        grid = (u'<Grid Margin="0,0,{pad},0"><Grid.ColumnDefinitions>{cols}</Grid.ColumnDefinitions>'
+        grid = (u'<Grid Margin="0,0,6,0"><Grid.ColumnDefinitions>{cols}</Grid.ColumnDefinitions>'
                 u'<Grid.RowDefinitions>{rows}</Grid.RowDefinitions>{cards}</Grid>').format(
-            pad=u"6", cols=u'<ColumnDefinition Width="*"/>' * columns,
-            rows=u'<RowDefinition Height="Auto"/>' * n_rows, cards=u"".join(group_parts))
-        groups_xaml = (u'<ScrollViewer Margin="0,20,0,0" MaxHeight="{mh}" '
+            cols=u'<ColumnDefinition Width="*"/>' * columns,
+            rows=u'<RowDefinition Height="Auto"/>' * len(groups), cards=u"".join(group_parts))
+        groups_xaml = (u'<ScrollViewer x:Name="GScroll" Margin="0,20,0,0" MaxHeight="{mh}" '
                        u'VerticalScrollBarVisibility="Auto">{sb}{grid}</ScrollViewer>'
                        .format(mh=int(max_height), sb=_DARK_SCROLL, grid=grid))
 
     # --- number fields card ---
     field_parts = []
+    f_cols = columns if len(fields) > 2 else 1
     for i, f in enumerate(fields):
         hint = f.get("hint", u"")
         hint_xaml = (u'<TextBlock Text="{}" Foreground="#6B7896" FontSize="11.5" Margin="0,2,0,0" '
                      u'TextWrapping="Wrap"/>'.format(_esc(hint)) if hint else u"")
         field_parts.append(
-            u'<Grid Margin="0,{top},0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/>'
-            u'<ColumnDefinition Width="140"/></Grid.ColumnDefinitions>'
+            u'<Grid x:Name="FR_{key}"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/>'
+            u'<ColumnDefinition Width="{bw}"/></Grid.ColumnDefinitions>'
             u'<StackPanel VerticalAlignment="Center" Margin="0,0,12,0">'
             u'<TextBlock Text="{label}" Foreground="#C8D0E2" FontSize="13"/>{hint}</StackPanel>'
-            u'<Border Grid.Column="1" CornerRadius="12" Background="#0E1525" BorderBrush="#5B47C9" '
+            u'<Border Grid.Column="1" VerticalAlignment="Center" MinHeight="34" CornerRadius="12" '
+            u'Background="#0E1525" BorderBrush="#5B47C9" '
             u'BorderThickness="1.3" Padding="12,4"><Grid><Grid.ColumnDefinitions>'
             u'<ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>'
             u'<TextBox x:Name="F_{key}" Background="Transparent" BorderThickness="0" Foreground="White" '
@@ -506,12 +613,13 @@ def ask_choices(title, subtitle=u"", groups=None, fields=None, rows=None, note=u
             u'VerticalContentAlignment="Center"/>'
             u'<TextBlock Grid.Column="1" Text="{unit}" Foreground="#8B6CFA" FontSize="12.5" '
             u'FontWeight="SemiBold" VerticalAlignment="Center" Margin="6,0,0,0"/></Grid></Border>'
-            u'</Grid>'.format(top=(u"0" if i == 0 else u"12"), label=_esc(f["label"]),
-                              hint=hint_xaml, key=f["key"], unit=_esc(f.get("unit", u""))))
+            u'</Grid>'.format(label=_esc(f["label"]), hint=hint_xaml, key=f["key"], bw=110 if f_cols > 1 else 140,
+                              unit=_esc(f.get("unit", u""))))
     fields_xaml = u""
     if field_parts:
         fields_xaml = (u'<Border Margin="0,12,0,0" CornerRadius="16" Background="#151F35" '
-                       u'Padding="18,14"><StackPanel>{}</StackPanel></Border>'.format(u"".join(field_parts)))
+                       u'Padding="18,14"><UniformGrid Columns="{}">{}</UniformGrid></Border>'
+                       .format(f_cols, u"".join(field_parts)))
 
     note_xaml = (u'<TextBlock Text="{}" Foreground="#6B7896" FontSize="12" TextWrapping="Wrap" '
                  u'Margin="2,12,0,0"/>'.format(_esc(note)) if note else u"")
@@ -529,27 +637,66 @@ def ask_choices(title, subtitle=u"", groups=None, fields=None, rows=None, note=u
     err = win.FindName("ErrorText")
     state = {"value": None}
 
-    # Fill each chip group with RadioButtons (one choice per group)
-    from System.Windows.Controls import RadioButton, TextBlock
+    # Fill each group with RadioButtons (one choice per group)
+    from System.Windows.Controls import RadioButton, TextBlock, Grid
     pick_style = win.FindResource("Pick")
+    card_style = None
+
+    def _chip(text, group_name):
+        rb = RadioButton()
+        rb.Style = pick_style
+        rb.GroupName = group_name
+        label = TextBlock()
+        label.Text = u"{}".format(text)
+        rb.Content = label
+        return rb
+
+    def _fill_cards(gi, grp, items):
+        cards = []
+        panel = win.FindName("GC_{}".format(gi))
+        name_run = win.FindName("GS_{}".format(gi))
+        for opt in grp["cards"]:
+            rb = _gallery_card(opt, card_style, u"grp_{}".format(gi))
+            rb.Checked += lambda s, a, text=opt["text"]: setattr(name_run, "Text", u":  " + text)
+            panel.Children.Add(rb)
+            items.append((rb, opt["value"]))
+            cards.append((rb, opt.get("tag")))
+        if grp.get("filters"):
+            bar = win.FindName("GF_{}".format(gi))
+
+            def _filter(tag):
+                for rb, t in cards:
+                    rb.Visibility = Visibility.Visible if tag is None or t == tag else Visibility.Collapsed
+            for tag, text in [(None, u"All")] + list(grp["filters"]):
+                chip = _chip(text, u"flt_{}".format(gi))
+                chip.IsChecked = tag is None
+                chip.Checked += lambda s, a, tag=tag: _filter(tag)
+                bar.Children.Add(chip)
+        return name_run
+
     radios = []   # per group: list of (radio, value)
     for gi, grp in enumerate(groups):
         panel = win.FindName("G_{}".format(gi))
-        options = grp.get("options") or []
-        current = grp.get("value")
         items = []
-        for oi, (value, text) in enumerate(options):
-            rb = RadioButton()
-            rb.Style = pick_style
-            rb.GroupName = u"grp_{}".format(gi)
-            label = TextBlock()
-            label.Text = u"{}".format(text)
-            rb.Content = label
-            rb.IsChecked = (value == current) if current is not None else (oi == 0)
+        name_run = None
+        if grp.get("cards"):
+            if card_style is None:
+                card_style = XamlReader.Parse(_CARD_STYLE)
+            name_run = _fill_cards(gi, grp, items)
+        for value, text in grp.get("options") or []:
+            rb = _chip(text, u"grp_{}".format(gi))
+            if name_run is not None:
+                rb.Checked += lambda s, a, run=name_run: setattr(run, "Text", u"")
             panel.Children.Add(rb)
             items.append((rb, value))
-        if items and not any(bool(r.IsChecked) for r, _ in items):
-            items[0][0].IsChecked = True
+        current = grp.get("value")
+        for rb, value in items:
+            if current is not None and value == current:
+                rb.IsChecked = True
+                break
+        else:
+            if items:
+                items[0][0].IsChecked = True
         radios.append(items)
 
     boxes = {}
@@ -558,17 +705,84 @@ def ask_choices(title, subtitle=u"", groups=None, fields=None, rows=None, note=u
         box.Text = u"{}".format(f.get("value", u""))
         boxes[f["key"]] = box
 
+    def _chosen(gi):
+        for rb, value in radios[gi]:
+            if rb.IsChecked:
+                return value
+        return None
+
+    by_key = dict((grp["key"], gi) for gi, grp in enumerate(groups))
+
+    def _shown(item):
+        rule = item.get("show_for")
+        return not rule or _chosen(by_key[rule[0]]) in rule[1]
+
+    def _arrange(sender=None, args=None):
+        """Show / hide groups and fields by their rule and close the gaps."""
+        row = col = 0
+        for gi, grp in enumerate(groups):
+            card = win.FindName("GB_{}".format(gi))
+            if not _shown(grp):
+                card.Visibility = Visibility.Collapsed
+                continue
+            card.Visibility = Visibility.Visible
+            wide = bool(grp.get("cards"))
+            if wide and col:
+                row, col = row + 1, 0
+            Grid.SetRow(card, row)
+            Grid.SetColumn(card, col)
+            Grid.SetColumnSpan(card, columns if wide else 1)
+            card.Margin = Thickness(0 if col == 0 else 6, 12 if row else 0,
+                                    0 if wide or col == columns - 1 else 6, 0)
+            col = columns if wide else col + 1
+            if col >= columns:
+                row, col = row + 1, 0
+        n = 0
+        for f in fields:
+            line = win.FindName("FR_" + f["key"])
+            if _shown(f):
+                line.Visibility = Visibility.Visible
+                last_col = n % f_cols == f_cols - 1
+                line.Margin = Thickness(0 if n % f_cols == 0 else 12, 0 if n < f_cols else 12,
+                                        0 if last_col else 12, 0)
+                n += 1
+            else:
+                line.Visibility = Visibility.Collapsed
+        _fit()
+
+    def _fit(sender=None, args=None):
+        """Small screens: shrink the scrolling part so the buttons always stay on screen."""
+        scroll = win.FindName("GScroll")
+        if scroll is None or not win.IsLoaded:
+            return
+        from System.Windows import SystemParameters
+        area = SystemParameters.WorkArea
+        scroll.MaxHeight = float(max_height)
+        win.UpdateLayout()
+        extra = win.ActualHeight - area.Height
+        if extra > 0:
+            scroll.MaxHeight = max(160.0, scroll.ActualHeight - extra)
+            win.UpdateLayout()
+            win.Top = area.Top + max(0.0, (area.Height - win.ActualHeight) / 2.0)
+
+    for key in set(x["show_for"][0] for x in groups + fields if x.get("show_for")):
+        for rb, _ in radios[by_key[key]]:
+            rb.Checked += _arrange
+    _arrange()
+    win.Loaded += _fit
+
     def _ok(sender, args):
         values = {}
         for gi, grp in enumerate(groups):
-            chosen = None
-            for rb, value in radios[gi]:
-                if rb.IsChecked:
-                    chosen = value
-                    break
-            values[grp["key"]] = chosen
+            values[grp["key"]] = _chosen(gi)
         for f in fields:
             text = (boxes[f["key"]].Text or u"").strip().replace(u",", u".")
+            if not _shown(f):
+                try:
+                    values[f["key"]] = float(text)
+                except Exception:
+                    values[f["key"]] = float(f.get("value") or 0)
+                continue
             try:
                 values[f["key"]] = float(text)
             except Exception:

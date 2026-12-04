@@ -7,8 +7,8 @@ resized, re-levelled or split. Updates position, rotation, size and rod length."
 # 1) Which supports: the selected ones (or the ones on selected pipes), all of them,
 #    or pick them now. Only supports placed by Support Generator can be re-adjusted:
 #    each one remembers its pipe.
-# 2) For every support: find its pipe again (also after a split), slide the support onto
-#    the pipe axis, turn it across the pipe, resize it to the pipe + insulation and run
+# 2) For every support: find its pipe again (also after a split), put the support back at its
+#    saved place along the pipe (a copied support: at the nearest point of the pipe), turn it across the pipe, resize it to the pipe + insulation and run
 #    the rod up to the nearest slab / beam again (host model and links).
 # 3) Supports whose pipe was deleted are left alone and selected at the end.
 # 4) Everything is one Ctrl+Z.
@@ -41,7 +41,8 @@ values = ui.ask_choices(
             {"key": "hang", "label": u"Hang from (underside of concrete only)",
              "options": [("both", u"Concrete slabs + beams"), ("floors", u"Concrete slabs only"),
                          ("beams", u"Concrete beams only")],
-             "value": cfg.get_option("hang", "both")}],
+             "value": cfg.get_option("hang", "both")},
+            hui.clash_group(cfg.get_option("clash", "check"))],
     fields=[{"key": "norod", "label": u"Rod if nothing is above", "unit": u"mm",
              "value": cfg.get_option("norod_mm", "1000"), "hint": u"Above the top of the pipe"}],
     note=u"Tip: select pipes you changed and run this to fix only their supports.",
@@ -49,6 +50,7 @@ values = ui.ask_choices(
 if not values:
     script.exit()
 cfg.hang = values["hang"]
+cfg.clash = values["clash"]
 cfg.norod_mm = "%g" % values["norod"]
 script.save_config()
 
@@ -72,46 +74,47 @@ for h in hangers:
     if fam.Name not in placers:
         placers[fam.Name] = hui.profile_for_family(doc, store, fam)
 
-group = DB.TransactionGroup(doc, TITLE)
-group.Start()
+# where every support belongs now (read only), to crop the search to that zone
+owners = hg.saved_owners(doc)
+located = [(h,) + tuple(hg.locate(doc, h, owners)) for h in hangers]
+zone = hg.compute_work_bbox([(pipe, dist) for _, pipe, dist in located if pipe is not None])
+
+finder = hg.StructureFinder(doc, zone, use_floors, use_beams)
+for name, pf in list(placers.items()):
+    placers[name] = hg.Placer(doc, pf, None, finder, no_structure_rod=hg.mm(values["norod"]),
+                              store=store) if pf else None
+
+t = DB.Transaction(doc, TITLE)
+t.Start()
 try:
-    with hui.RefView(doc) as ref_view:
-        finder = hg.StructureFinder(ref_view, use_floors, use_beams, use_links=True)
-        for name, pf in list(placers.items()):
-            placers[name] = hg.Placer(doc, pf, None, finder, no_structure_rod=hg.mm(values["norod"])) \
-                if pf else None
-        t = DB.Transaction(doc, "Re-adjust supports")
-        t.Start()
-        with forms.ProgressBar(title="Re-adjusting supports... ({value} of {max_value})",
-                               cancellable=True) as pb:
-            for i, h in enumerate(hangers):
-                if pb.cancelled:
-                    break
-                pb.update_progress(i + 1, len(hangers))
-                placer = placers.get(h.Symbol.Family.Name)
-                if placer is None:
-                    no_profile.append(h.Id)
-                    continue
-                pipe, dist = hg.locate(doc, h)
-                if pipe is None:
-                    lost.append((h.Id, dist))
-                    continue
-                try:
-                    if placer.adjust(h, pipe, dist):
-                        changed += 1
-                    else:
-                        same += 1
-                    done_ids.append(h.Id)
-                except Exception as ex:
-                    placer.problems.append((h.Id, u"{}".format(ex)))
-        t.Commit()
-    group.Assimilate()
+    with forms.ProgressBar(title="Re-adjusting supports... ({value} of {max_value})",
+                           cancellable=True) as pb:
+        for i, (h, pipe, dist) in enumerate(located):
+            if pb.cancelled:
+                break
+            pb.update_progress(i + 1, len(hangers))
+            placer = placers.get(h.Symbol.Family.Name)
+            if placer is None:
+                no_profile.append(h.Id)
+                continue
+            if pipe is None:
+                lost.append((h.Id, dist))
+                continue
+            try:
+                if placer.adjust(h, pipe, dist):
+                    changed += 1
+                else:
+                    same += 1
+                done_ids.append(h.Id)
+            except Exception as ex:
+                placer.problems.append((h.Id, u"{}".format(ex)))
+    t.Commit()
 except Exception as ex:
-    if group.HasStarted() and not group.HasEnded():
-        group.RollBack()
+    if t.HasStarted() and not t.HasEnded():
+        t.RollBack()
     ui.alert(TITLE, u"{}".format(ex), "error", "Nothing was changed")
     script.exit()
-
+hui.save_calibration(store, placers.values())
 # ---------------------------------------------------------------
 # Result
 # ---------------------------------------------------------------
@@ -123,11 +126,13 @@ for p in real:
     bad |= p.bad_params
 
 details = []
-clashing, notes = hui.clash_details(doc, done_ids, TITLE) if done_ids else ([], [])
+check = values["clash"] == "check"
+clashing, notes = hui.clash_details(doc, done_ids, TITLE) if done_ids and check else ([], [])
 details += notes
 if lost:
-    details.append(u"{} support(s) lost their pipe (the pipe or that piece of it was deleted). "
-                   u"They are selected now.".format(len(lost)))
+    for reason in sorted(set(r for _, r in lost)):
+        details.append(u"{} support(s) left as is: {}. They are selected now.".format(
+            sum(1 for _, r in lost if r == reason), reason))
 hui.select_ids(uidoc, [i for i, _ in lost] + clashing)
 if no_structure:
     details.append(u"{} support(s) found no concrete / floor within 6 m: set to {:g} mm from the pipe."
@@ -155,5 +160,5 @@ else:
 
 ui.show_result(TITLE, status, headline,
                stats=[(str(changed), "Updated"), (str(same), "Already right"), (str(len(lost)), "Lost pipe"),
-                      (str(len(clashing)), "Clashes")],
+                      (str(len(clashing)) if check else u"-", "Clashes")],
                details=details)
