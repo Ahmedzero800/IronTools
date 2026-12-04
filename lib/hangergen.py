@@ -179,6 +179,33 @@ def load_profiles():
     return data
 
 
+def is_builtin_family(family):
+    """True for a family that ships with IronTools (support_profiles.json)."""
+    return any(p["family"] == family for p in builtin_profiles())
+
+
+def remove_profile(data, family):
+    """Take a family this PC added (with + Add family) out of the tool: its settings and its
+    saved picture. Built-in families cannot be removed. The family stays in the Revit project.
+    Changes `data` in place and saves it. Returns True if it was removed."""
+    if not family or is_builtin_family(family):
+        return False
+    before = len(data.get("profiles", []))
+    data["profiles"][:] = [p for p in data.get("profiles", []) if p.get("family") != family]
+    if len(data["profiles"]) == before:
+        return False
+    if data.get("last") == family:
+        data["last"] = u""
+    png = os.path.join(_user_previews_dir(), family + u".png")
+    if os.path.isfile(png):
+        try:
+            os.remove(png)
+        except Exception:
+            pass
+    save_profiles(data)
+    return True
+
+
 def save_profiles(data):
     """Save this PC's profiles and reach calibration cache (built-in profiles are not duplicated)."""
     keep = dict(data)

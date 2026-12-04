@@ -515,13 +515,26 @@ def _gallery_card(opt, style, group_name):
     """One picture card (RadioButton) with a large preview when the mouse rests on it."""
     from System.Windows.Controls import RadioButton, ToolTip, ToolTipService
     bmp = _load_image(opt.get("image"))
+    # a card the user added gets a small x in its corner (removes the card, see ask_choices)
+    remove_xaml = (
+        u'<Button x:Name="Del" HorizontalAlignment="Right" VerticalAlignment="Top" '
+        u'Margin="0,-3,-1,0" Width="20" Height="20" Cursor="Hand" ToolTip="Remove this card">'
+        u'<Button.Template><ControlTemplate TargetType="Button">'
+        u'<Border x:Name="b" CornerRadius="10" Background="#2B1730" BorderBrush="#6B2F4A" '
+        u'BorderThickness="1"><Path Data="M6,6 L12,12 M12,6 L6,12" Stroke="#F04461" '
+        u'StrokeThickness="1.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round" '
+        u'HorizontalAlignment="Center" VerticalAlignment="Center" Width="18" Height="18"/>'
+        u'</Border><ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True">'
+        u'<Setter TargetName="b" Property="Background" Value="#5A1E33"/></Trigger>'
+        u'</ControlTemplate.Triggers></ControlTemplate></Button.Template></Button>'
+        if opt.get("removable") else u"")
     card = XamlReader.Parse(
-        u'<StackPanel {ns}>{pic}<TextBlock Text="{t}" Foreground="#E6EAF4" FontSize="11.5" '
+        u'<Grid {ns}><StackPanel>{pic}<TextBlock Text="{t}" Foreground="#E6EAF4" FontSize="11.5" '
         u'TextAlignment="Center" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" '
         u'MaxHeight="31" Margin="0,3,0,0"/>'
         u'<TextBlock Text="{b}" Foreground="#8B7BD8" FontSize="10" TextAlignment="Center"/>'
-        u'</StackPanel>'.format(ns=_NS, pic=_picture_xaml(68), t=_esc(opt["text"]),
-                                b=_esc(opt.get("badge", u""))))
+        u'</StackPanel>{x}</Grid>'.format(ns=_NS, pic=_picture_xaml(68), t=_esc(opt["text"]),
+                                          b=_esc(opt.get("badge", u"")), x=remove_xaml))
     _set_picture(card, bmp)
     rb = RadioButton()
     rb.Style = style
@@ -556,7 +569,9 @@ def ask_choices(title, subtitle=u"", groups=None, fields=None, rows=None, note=u
     groups : list of dicts {key, label, options: [(value, text), ...], value (opt)}
              -> result[key] = the chosen value (any Python object)
              A picture gallery (full width) when the group has "cards":
-             cards   : [{value, text, badge, image, tag, title, tip}, ...]
+             cards   : [{value, text, badge, image, tag, title, tip, removable}, ...]
+             on_remove : callable(value, owner window) -> True when removed; cards with
+                       "removable" get an x that calls it and then drop out of the gallery
              filters : [(tag, text), ...] buttons above the cards that show one tag only
              options : extra chips under the cards (same single choice as the cards)
     fields : list of dicts {key, label, value, unit (opt), hint (opt)}
@@ -656,12 +671,33 @@ def ask_choices(title, subtitle=u"", groups=None, fields=None, rows=None, note=u
         cards = []          # (radio, filter tag, tab)
         panel = win.FindName("GC_{}".format(gi))
         name_run = win.FindName("GS_{}".format(gi))
+        def _remove_card(rb, value):
+            """x clicked: the group's on_remove asks and removes; then the card leaves."""
+            if not grp["on_remove"](value, win):
+                return
+            was_checked = rb.IsChecked
+            panel.Children.Remove(rb)
+            for lst in (items, cards):
+                lst[:] = [it for it in lst if it[0] is not rb]
+            if was_checked:
+                for other, _, _ in cards:
+                    if other.Visibility == Visibility.Visible:
+                        other.IsChecked = True
+                        break
+                else:
+                    if items:
+                        items[0][0].IsChecked = True
+            _apply()
+
         for opt in grp["cards"]:
             rb = _gallery_card(opt, card_style, u"grp_{}".format(gi))
             rb.Checked += lambda s, a, text=opt["text"]: setattr(name_run, "Text", u":  " + text)
             panel.Children.Add(rb)
             items.append((rb, opt["value"]))
             cards.append((rb, opt.get("tag"), opt.get("tab")))
+            if opt.get("removable") and grp.get("on_remove"):
+                rb.Content.FindName("Del").Click += \
+                    lambda s, a, rb=rb, v=opt["value"]: _remove_card(rb, v)
         tabs = list(grp.get("tabs") or [])
         start_tab = None
         if tabs:

@@ -170,19 +170,35 @@ def family_group(store, doc, label, value, key="family"):
                 if not p.get("hidden") and _available(doc, store, p, in_library, in_project, index)]
     profiles.sort(key=lambda p: (hg.KINDS.index(hg.profile_kind(p)),
                                  hg.MOUNTS.index(hg.mount_of(p)), family_label(p).lower()))
+    builtin = set(b["family"] for b in hg.builtin_profiles())
     cards = []
     for p in profiles:
         mount = hg.mount_of(p)
         kind = hg.profile_kind(p)
         tip = MOUNT_TIP[mount]
+        mine = p["family"] not in builtin       # added on this PC: the card can be removed
+        if mine:
+            tip += u" Added by you (the x button removes this card)."
         if p.get("group"):
             tip += u" Can carry several {}s side by side.".format(hg.KIND_LABEL[kind])
         if kind == "duct" and p.get("p_size") and not p.get("p_width"):
             tip += u" For round ducts only."
         cards.append({"value": p["family"], "text": p.get("label") or p["family"],
                       "badge": MOUNT_LABEL[mount], "tag": mount, "tab": kind,
-                      "title": p["family"], "tip": tip,
+                      "title": p["family"], "tip": tip, "removable": mine,
                       "image": hg.preview_for_profile(store, p, doc, index)})
+
+    def _remove(family, owner=None):
+        """x on a card the user added: ask, then take it out of the tool (not out of Revit)."""
+        if not ui.confirm(u"Remove support family",
+                          headline=u"Remove this card from the Support tools?",
+                          details=[family,
+                                   u"The Revit project is not changed: placed supports and the "
+                                   u"loaded family stay as they are.",
+                                   u"To bring it back later use + Add family..."],
+                          ok_text=u"Remove", owner=owner):
+            return False
+        return hg.remove_profile(store, family)
     lib = store.get("library") or u""
     lib_text = u"Library folder..." if not lib else u"Library: " + os.path.basename(lib.rstrip(u"\\/"))
     used = set(c["tag"] for c in cards)
@@ -190,7 +206,8 @@ def family_group(store, doc, label, value, key="family"):
     return {"key": key, "label": label, "cards": cards, "value": value,
             "tabs": [(k, KIND_TAB[k]) for k in hg.KINDS if k in kinds],
             "filters": [(m, MOUNT_LABEL[m]) for m in hg.MOUNTS if m in used],
-            "options": [(ADD, u"+ Add family..."), (LIBRARY, lib_text)]}
+            "options": [(ADD, u"+ Add family..."), (LIBRARY, lib_text)],
+            "on_remove": _remove}
 
 def set_library(store):
     """Choose the folder that holds the support .rfa files. Returns True if one was set."""
