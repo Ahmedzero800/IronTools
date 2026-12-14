@@ -9,7 +9,7 @@ pyRevit extension for MEP work in Revit (tested on pyRevit 7 / Revit 2023-2025).
 **Iron Tools tab**
 - **3D MEP Router**: 3D Route, Branch, Settings
 - **Sprinkler Tools**: Align & Connect, Connect Only
-- **Support Tools**: Support Generator, Re-adjust, Replace Support *(new)*
+- **Support Tools**: Support Generator, Re-adjust, Replace Support, Fix Spacing *(new)*, Review Supports *(new)*
 - **Modify Tools**: Lift Elements, Set Height By Ref
 - **Annotation Tools**: Smart Tag
 - **View Tools**: Template Manager
@@ -41,9 +41,31 @@ Supports for **pipes, ducts and cable trays** placed for you, sized to the run a
 
 It looks in this model **and every loaded link** (structural or architectural). Every support ends **1 mm before** the concrete, floor or wall, measured on its real 3D geometry (anchors and base plates included), so nothing clashes in Navisworks. After each run a clash check (it can be switched off) lists and selects any support that still touches structure or a wall (demolished elements are ignored).
 
-**Re-adjust**: moved, resized, re-levelled or split a pipe? Select the pipes (or the supports) and click Re-adjust: the supports go back to their saved place on their pipes (also when a support itself was dragged away), resize and re-fix to the structure.
+**Re-adjust**: moved, resized, re-levelled or split a pipe? Select the pipes (or the supports) and click Re-adjust: the supports go back to their saved place on their pipes (also when a support itself was dragged away), resize and re-fix to the structure. Supports that Fix Spacing locked after a hand move stay where you put them.
 
 **Replace Support**: swap supports for another family in one go, at the same spots. Comments, Mark and workset are kept.
+
+Re-adjust and Replace Support can also work on the supports **inside the active view** only.
+
+**Fix Spacing** (pipes): you moved a support by hand, for example off a clash, and now a span is too long? Type the **max span** and the tool puts the run right:
+- Supports you moved by hand (more than 20 mm) stay where they are. The others are re-spaced evenly, and missing ones are added with the family and type of the nearest support.
+- Spans are measured along the run, through the fittings. Stretches that are already fine are not touched.
+- A moved or added support that clashes with the structure (or also with ducts, trays, conduits and other pipes) slides along the run to a free spot that keeps both spans under the max. If there is none, it is flagged for Review Supports.
+- Pick the runs, or fix every run **inside the active view**; supports outside the view are never moved. One Ctrl+Z.
+
+**Review Supports**: one list of every support that needs a look. The window stays open while you work in Revit.
+
+| Problem | Meaning |
+|---|---|
+| Clash | Touches the structure or a wall |
+| Not placed | The tools could not place or update it |
+| Added | Added or moved by Fix Spacing, waits for your approval |
+| Long span | Pipes: two neighbour supports further apart than the limit for the pipe size |
+| Off its pipe | The pipe was moved, resized or deleted |
+
+- Give each one a status (**Open / Postponed / Approved**) and a note. They are saved in the model, so the team sees them after a sync. An approved support opens again when it gets a new problem.
+- **Zoom** to a support, or tick several to select them in Revit or change their status together. Filter by problem, by text or by the active view.
+- **Span limits** start at 3660 mm up to DN 32 and 4570 mm above it (NFPA 13, steel pipe). Change them in the window to suit your project and local code; they are saved in the model.
 
 **Your support families.** IronTools ships ready settings for a set of pipe, duct and cable tray support families (`lib/support_profiles.json`). The families themselves are not included: choose **Library folder...** in the dialog and point it at the folder with your `.rfa` files (sub-folders such as `PIPE`, `DUCT`, `CT` are fine). A picture with the same name next to an `.rfa` is used as its card. Take an `.rfa` out of the folder and its card goes away. Families whose names match a ready setting appear in the list by themselves (for example `SUP_PIPE_FLR-H_TPost.rfa` shows as *Floor: T-post*). Any other family: **+ Add family...**; the tool guesses which parameters to drive and you check them once. A family you added this way has a small **x** on its card to take it out of the tool again (the ready families have none, and the Revit project is not changed). If a project does not have the family yet, it is loaded from the library folder. Everything is one Ctrl+Z.
 
