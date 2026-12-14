@@ -304,7 +304,6 @@ def shift_clashes(doc, placer, ids, title, max_shift_mm=600):
     """Move new supports that cut into the structure / a wall along their run (up to
     `max_shift_mm` each way) to the nearest free spot. Opens its own transaction.
     Returns (number moved, clashing ids that could not move, note lines)."""
-    from pyrevit import script
     els = [el for el in [doc.GetElement(i) for i in ids] if el is not None]
     if not els:
         return 0, [], []
@@ -340,28 +339,18 @@ def shift_clashes(doc, placer, ids, title, max_shift_mm=600):
             t.RollBack()
         raise
     notes = []
-    if moved or stuck:
-        out = script.get_output()
-        if moved:
-            out.print_md(u"### {} - supports moved off a clash".format(title))
-            for eid, delta in moved:
-                out.print_md(u"- {} : moved {:+.0f} mm along its run".format(out.linkify(eid), delta))
-            notes.append(u"{} support(s) moved along the run to get off a clash.".format(len(moved)))
-        if stuck:
-            out.print_md(u"### {} - supports still in a clash (no free spot within {} mm)".format(
-                title, max_shift_mm))
-            for eid, h in stuck:
-                out.print_md(u"- {} : {}".format(out.linkify(eid), u"; ".join(h)))
-            notes.append(u"{} support(s) still touch the structure or a wall: no free spot within "
-                         u"{} mm. They are selected and listed in the pyRevit output window."
-                         .format(len(stuck), max_shift_mm))
+    if moved:
+        notes.append(u"{} support(s) moved along the run to get off a clash.".format(len(moved)))
+    if stuck:
+        log_issues(doc, title, u"clash", [(eid, u"; ".join(h)) for eid, h in stuck])
+        notes.append(u"{} support(s) still touch the structure or a wall: no free spot within "
+                     u"{} mm. They are selected now; {}".format(len(stuck), max_shift_mm, ISSUES_HINT))
     return len(moved), [e for e, _ in stuck], notes
 
 
 def clash_details(doc, ids, title):
-    """Run the clash check on new / changed supports. Returns (clashing ids, note lines)
-    and lists them in the pyRevit output window."""
-    from pyrevit import script
+    """Run the clash check on new / changed supports. Returns (clashing ids, note lines).
+    The clashes are logged silently; Review Supports checks them again live."""
     els = [el for el in [doc.GetElement(i) for i in ids] if el is not None]
     checker = hg.ClashChecker(doc, hg.compute_work_bbox(els))
     bad = []
@@ -372,12 +361,103 @@ def clash_details(doc, ids, title):
             bad.append((eid, h))
     if not bad:
         return [], []
-    out = script.get_output()
-    out.print_md(u"### {} - supports that touch the structure or a wall".format(title))
-    for eid, h in bad:
-        out.print_md(u"- {} : {}".format(out.linkify(eid), u"; ".join(h)))
+    log_issues(doc, title, u"clash", [(eid, u"; ".join(h)) for eid, h in bad])
     return [e for e, _ in bad], [u"{} support(s) touch the structure or a wall (clash). They are selected "
-                                 u"and listed in the pyRevit output window.".format(len(bad))]
+                                 u"now; {}".format(len(bad), ISSUES_HINT)]
+
+
+# ---------------------------------------------------------------
+# Silent issue log: clashes and failed supports are kept here (per model) instead of
+# popping up the output window on every run. The Review Supports window shows them all.
+# %APPDATA%\pyRevit\IronTools\support_issues.json
+# ---------------------------------------------------------------
+ISSUES_HINT = u"open Review Supports to see the full list."
+
+
+def _issues_path():
+    return os.path.join(hg._appdata_root(), u"support_issues.json")
+
+
+def _doc_key(doc):
+    try:
+        if doc.IsWorkshared:
+            mp = doc.GetWorksharingCentralModelPath()
+            if mp is not None:
+                return DB.ModelPathUtils.ConvertModelPathToUserVisiblePath(mp)
+    except Exception:
+        pass
+    return doc.PathName or doc.Title
+
+
+def _read_issue_store():
+    import io
+    import json
+    path = _issues_path()
+    if os.path.isfile(path):
+        try:
+            with io.open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def _write_issue_store(data):
+    import io
+    import json
+    try:
+        text = json.dumps(data, ensure_ascii=False, indent=1)
+        if not isinstance(text, type(u"")):
+            text = text.decode("utf-8")
+        with io.open(_issues_path(), "w", encoding="utf-8") as fh:
+            fh.write(text)
+    except Exception:
+        pass
+
+
+def load_issues(doc):
+    """Logged issues of this model: [{"id", "kind", "tool", "text", "time"}, ...]."""
+    return list(_read_issue_store().get(_doc_key(doc), []))
+
+
+def save_issues(doc, items):
+    data = _read_issue_store()
+    key = _doc_key(doc)
+    if items:
+        data[key] = items
+    else:
+        data.pop(key, None)
+    _write_issue_store(data)
+
+
+def log_issues(doc, tool, kind, entries):
+    """Add [(element id, text), ...] to the log. kind: 'clash' (a support) or
+    'failed' (a support or run that could not be placed). Same id + kind replaces the old line."""
+    if not entries:
+        return
+    import datetime
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    items = load_issues(doc)
+    fresh = []
+    for eid, text in entries:
+        n = eid if isinstance(eid, int) else hg.id_int(eid)
+        fresh.append({"id": n, "kind": kind, "tool": tool, "text": u"{}".format(text), "time": now})
+    keys = set((x["id"], x["kind"], x["text"] if kind == u"failed" else u"") for x in fresh)
+    items = [x for x in items
+             if (x.get("id"), x.get("kind"), x.get("text") if x.get("kind") == u"failed" else u"")
+             not in keys]
+    save_issues(doc, items + fresh)
+
+
+def element_id(n):
+    """ElementId from a stored integer (Revit 2023-2025+)."""
+    try:
+        from System import Int64
+        return DB.ElementId(Int64(n))
+    except Exception:
+        return DB.ElementId(int(n))
 
 
 def hangers_from_selection(doc, uidoc):
@@ -412,12 +492,26 @@ def pick_hangers(doc, uidoc, prompt):
     return [doc.GetElement(r) for r in refs]
 
 
-def scope_group(selected, total):
-    """Chip group: which supports to work on."""
+def hangers_in_view(doc, view, hangers):
+    """The supports of `hangers` visible in this view ([] on a sheet / schedule);
+    None when Revit cannot list the elements of the view."""
+    try:
+        keep = set(hg.id_int(i) for i in DB.FilteredElementCollector(doc, view.Id)
+                   .WhereElementIsNotElementType().ToElementIds())
+    except Exception:
+        return None
+    return [h for h in hangers if hg.id_int(h.Id) in keep]
+
+
+def scope_group(selected, total, in_view=None):
+    """Chip group: which supports to work on. in_view: supports of the active view
+    (adds the "view" option; the caller handles that scope itself)."""
     options = []
     if selected:
         options.append(("sel", u"Selected ({})".format(len(selected))))
     options.append(("all", u"All in the model ({})".format(total)))
+    if in_view is not None:
+        options.append(("view", u"Inside the active view ({})".format(len(in_view))))
     options.append(("pick", u"Pick them now"))
     return {"key": "scope", "label": u"Which supports", "options": options,
             "value": "sel" if selected else "pick"}
@@ -477,53 +571,88 @@ def _run(doc, name, action):
         raise
 
 
-def pick_path(doc, uidoc, mount, kind="pipe"):
-    """Continuous path: click the pipes one by one, in order. Clicking the last one again takes
-    it back; Esc = done. Returns ([pipes], point of the first click)."""
+# one colour per path, so the paths picked so far stay apart on screen
+PATH_RGB = [hg.MARKER_RGB, (0, 170, 255), (0, 200, 90), (230, 60, 200), (240, 200, 0),
+            (140, 90, 255), (0, 200, 200), (255, 70, 70)]
+
+
+def pick_paths(doc, uidoc, mount, kind="pipe", title=u"Support Generator"):
+    """Continuous path, several paths in one go: click the pipes of a path one by one, in order
+    (clicking the last one again takes it back), then Esc. A small card then asks: next path,
+    place the supports, or cancel. Every path keeps its own colour on screen.
+    Returns [([pipes], point of the first click), ...] in picking order ([] = nothing to place)."""
     view = uidoc.ActiveView
-    ogs = DB.OverrideGraphicSettings()
-    ogs.SetProjectionLineColor(DB.Color(*hg.MARKER_RGB))
-    ogs.SetProjectionLineWeight(8)
-    ids, before, first_pt = [], {}, None
+    what = hg.KIND_LABEL[kind]
+    paths = []                          # finished paths: ([ElementId], first point)
+    owner = {}                          # id_int -> path number (1-based) it belongs to
+    before = {}                         # id_int -> overrides before we coloured it
+    ids, first_pt = [], None            # the path being picked now
     note = u""
-    group = DB.TransactionGroup(doc, "Pick path")
+    group = DB.TransactionGroup(doc, "Pick paths")
     group.Start()
     try:
         while True:
-            prompt = (u"Continuous path: {}click {} {} of the path, in order ({} picked). Click the "
-                      u"last one again to undo it. Esc = place the supports".format(
-                          note, hg.KIND_LABEL[kind], len(ids) + 1, len(ids)))
+            n = len(paths) + 1
+            rgb = PATH_RGB[(n - 1) % len(PATH_RGB)]
+            prompt = (u"Path {}: {}click {} {} of the path, in order ({} picked). Click the last one "
+                      u"again to undo it. Esc = end this path".format(
+                          n, note, what, len(ids) + 1, len(ids)))
             note = u""
             try:
                 ref = uidoc.Selection.PickObject(ObjectType.Element, _PipeFilter(kind), prompt)
             except OperationCanceledException:
+                if not ids and not paths:
+                    break                   # nothing picked at all: leave, as before
+                if ids:
+                    paths.append((list(ids), first_pt))
+                    ids, first_pt = [], None
+                done = len(paths)
+                pipes_total = sum(len(p[0]) for p in paths)
+                answer = ui.ask_buttons(
+                    title, u"{} path(s) picked, {} {}(s)".format(done, pipes_total, what),
+                    details=[u"Next path: pick another run; its starting distance and spacing "
+                             u"start again from its own first {}.".format(what),
+                             u"Place supports: place on all {} path(s) now.".format(done)],
+                    buttons=[(u"cancel", u"Cancel all"), (u"place", u"Place supports"),
+                             (u"next", u"Next path")],
+                    closed=u"next")
+                if answer == u"next":
+                    continue
+                if answer == u"cancel":
+                    paths = []
                 break
             pipe = doc.GetElement(ref)
+            key = hg.id_int(pipe.Id)
             line = hg.pipe_line(pipe)
             if line is None or hg.is_vertical(line) != (mount == "riser"):
-                note = u"[that pipe is {} - not for this support] ".format(
-                    u"not straight" if line is None else
+                note = u"[that {} is {} - not for this support] ".format(
+                    what, u"not straight" if line is None else
                     u"horizontal" if mount == "riser" else u"vertical")
                 continue
             if ids and pipe.Id == ids[-1]:
                 ids.pop()
-                settings = before[hg.id_int(pipe.Id)]
-            elif pipe.Id in ids:
-                note = u"[already in the path] "
+                owner.pop(key, None)
+                settings = before.pop(key)
+            elif key in owner:
+                note = (u"[already in this path] " if owner[key] == n
+                        else u"[already in path {}] ".format(owner[key]))
                 continue
             else:
                 if not ids:
                     first_pt = ref.GlobalPoint
                 ids.append(pipe.Id)
-                before[hg.id_int(pipe.Id)] = view.GetElementOverrides(pipe.Id)
-                settings = ogs
+                owner[key] = n
+                before[key] = view.GetElementOverrides(pipe.Id)
+                settings = DB.OverrideGraphicSettings()
+                settings.SetProjectionLineColor(DB.Color(*rgb))
+                settings.SetProjectionLineWeight(8)
             try:
                 _run(doc, "Show path", lambda: view.SetElementOverrides(pipe.Id, settings))
             except Exception:
                 pass                # this view cannot be coloured: picking still works
     finally:
         group.RollBack()
-    return [doc.GetElement(i) for i in ids], first_pt
+    return [([doc.GetElement(i) for i in p_ids], pt) for p_ids, pt in paths]
 
 
 def _needs_element_pick(view):

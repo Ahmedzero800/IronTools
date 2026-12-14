@@ -2,5 +2,5 @@ title: Re-adjust
 tooltip: >-
   Put supports back on their pipes after the pipes were moved, resized, re-levelled or split.
   Updates position, rotation, clamp size and rod length (to the slab / beam above, also in links).
-  Select supports or the pipes you changed, or run it on all supports. One Ctrl+Z undoes everything.
+  Select supports or the pipes you changed, or run it on the active view only or on all supports. One Ctrl+Z undoes everything.
 author: IronTools

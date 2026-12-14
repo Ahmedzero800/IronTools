@@ -949,12 +949,13 @@ def _transformed_outline(bbox, inv_transform):
     )
 
 
-def _link_has_structure(link_inst, bbox=None):
-    """True when `link_inst` is loaded and contains structural/architectural elements in `bbox`."""
+def _link_has_structure(link_inst, bbox=None, cats=None):
+    """True when `link_inst` is loaded and contains structural/architectural elements (or the
+    given `cats`) in `bbox`."""
     ld = link_inst.GetLinkDocument()
     if ld is None:
         return False
-    flt = DB.ElementMulticategoryFilter(List[DB.BuiltInCategory](_STRUCT_LINK_CATS))
+    flt = DB.ElementMulticategoryFilter(List[DB.BuiltInCategory](cats or _STRUCT_LINK_CATS))
     col = DB.FilteredElementCollector(ld).WherePasses(flt).WhereElementIsNotElementType()
     if bbox is not None:
         try:
@@ -1256,10 +1257,16 @@ def _cross_point(run, c, lead_dir, max_side=mm(3000), max_angle_deg=5.0):
     return min(max(along, 0.0), rl.Length), side
 
 
-def stamp(hanger, pipe, dist, center_z=None, partners=None):
+FLAG_KEYS = ("path", "lock", "review")     # kept by stamp() when a support is moved / adjusted
+
+
+def stamp(hanger, pipe, dist, center_z=None, partners=None, path=None):
     """Remember on the support which pipe it belongs to and how far along it is
-    (and, for a multi-run trapeze, the other runs it carries)."""
+    (and, for a multi-run trapeze, the other runs it carries). The flags `path` (bus id),
+    `lock` (moved by hand, keep its place) and `review` (added / clash) of an older stamp are
+    kept; `path` overrides the bus id when given."""
     try:
+        old = read_stamp(hanger) or {}
         sch = _schema()
         ent = Entity(sch)
         line = pipe_line(pipe)
@@ -1272,10 +1279,35 @@ def stamp(hanger, pipe, dist, center_z=None, partners=None):
             data["group"] = [r.UniqueId for r, _ in partners]
         if center_z is not None:
             data["z"] = round(center_z, 6)
+        for key in FLAG_KEYS:
+            if key in old:
+                data[key] = old[key]
+        if path:
+            data["path"] = path
         ent.Set[str]("Data", json.dumps(data))
         hanger.SetEntity(ent)
     except Exception:
         pass
+
+
+def set_flags(hanger, **flags):
+    """Rewrite the stamp of a support with the given keys (a value of None removes the key).
+    Inside an open transaction. Returns False when the support has no stamp."""
+    data = read_stamp(hanger)
+    if data is None:
+        return False
+    for key, value in flags.items():
+        if value is None:
+            data.pop(key, None)
+        else:
+            data[key] = value
+    try:
+        ent = Entity(_schema())
+        ent.Set[str]("Data", json.dumps(data))
+        hanger.SetEntity(ent)
+        return True
+    except Exception:
+        return False
 
 
 def read_stamp(el):
@@ -1877,9 +1909,10 @@ class Placer(object):
         DB.ElementTransformUtils.RotateElement(self.doc, inst.Id, axis, turn)
         return True
 
-    def place(self, pipe, dist, partners=None):
+    def place(self, pipe, dist, partners=None, path=None):
         """Place one support on `pipe` at `dist` (feet from its start). Returns the instance or None.
-        `partners` [(run, dist), ...]: other runs the same support carries (multi-run trapeze)."""
+        `partners` [(run, dist), ...]: other runs the same support carries (multi-run trapeze).
+        `path`: id of the continuous path (bus) it belongs to, saved in its stamp."""
         doc = self.doc
         line = pipe_line(pipe)
         lvl = _level_for(doc, pipe)
@@ -1901,7 +1934,7 @@ class Placer(object):
         except Exception:
             pass
         self._apply(inst, s)
-        stamp(inst, pipe, dist, pipe_center_z(pipe, dist), partners)
+        stamp(inst, pipe, dist, pipe_center_z(pipe, dist), partners, path=path)
         return inst
 
     def adjust(self, inst, pipe, dist, partners=None):
@@ -1959,6 +1992,10 @@ class Placer(object):
         if inst is None:
             return None
         copy_identity(old, inst)
+        old_data = read_stamp(old) or {}
+        kept = dict((k, old_data[k]) for k in FLAG_KEYS if k in old_data)
+        if kept:
+            set_flags(inst, **kept)
         try:
             self.doc.Delete(old.Id)
         except Exception:
@@ -2287,6 +2324,130 @@ def _merge_intervals(intervals):
     return merged
 
 
+class PathGeom(object):
+    """Geometry of a continuous path (bus) made of an ordered chain of split pipes: the path
+    coordinate `s` (feet from the start of the first pipe, through fitting gaps), the forbidden
+    fitting zones, and `s` <-> (pipe, local dist) mapping. Read-only: never changes the pipes.
+    .total (ft), .zones [[a, b], ...] merged, .pipes (set of UniqueIds), .vertical / .short
+    (skipped pipe counts), .segs [(pipe, line, entry_idx, exit_idx, s_start, s_end)]."""
+
+    def __init__(self, ordered_pipes, first_click_pt=None, fitting_clearance=mm(100), mount="ceiling"):
+        self.segs = []
+        self.zones = []
+        self.total = 0.0
+        self.end_has_fit = False
+        self.clr_ft = max(0.0, float(fitting_clearance))
+        valid = []
+        vertical = short = 0
+        for p in ordered_pipes:
+            line = pipe_line(p) if is_pipe(p) else None
+            if line is None:
+                continue
+            if is_vertical(line) != (mount == "riser"):
+                vertical += 1
+                continue
+            if line.Length < mm(20):
+                short += 1
+                continue
+            valid.append((p, line))
+        self.vertical, self.short = vertical, short
+        self.pipes = set(p.UniqueId for p, _ in valid)
+        if not valid:
+            return
+
+        # 1) Orient each pipe along the path: (pipe, line, entry_idx, exit_idx, s_start, s_end)
+        segs = self.segs
+        if len(valid) == 1:
+            p0, l0 = valid[0]
+            e0, e1 = l0.GetEndPoint(0), l0.GetEndPoint(1)
+            if first_click_pt is not None and (first_click_pt - e1).GetLength() < (first_click_pt - e0).GetLength():
+                entry_idx, exit_idx = 1, 0
+            else:
+                entry_idx, exit_idx = 0, 1
+            segs.append((p0, l0, entry_idx, exit_idx, 0.0, l0.Length))
+        else:
+            p0, l0 = valid[0]
+            p1, l1 = valid[1]
+            best_pair = None
+            for a in (0, 1):
+                for b in (0, 1):
+                    d_ab = (l0.GetEndPoint(a) - l1.GetEndPoint(b)).GetLength()
+                    if best_pair is None or d_ab < best_pair[0]:
+                        best_pair = (d_ab, a, b)
+            exit0 = best_pair[1]
+            entry0 = 1 - exit0
+            segs.append((p0, l0, entry0, exit0, 0.0, l0.Length))
+            prev_exit_pt = l0.GetEndPoint(exit0)
+            cum_s = l0.Length
+
+            for pk, lk in valid[1:]:
+                d0 = (lk.GetEndPoint(0) - prev_exit_pt).GetLength()
+                d1 = (lk.GetEndPoint(1) - prev_exit_pt).GetLength()
+                if d0 <= d1:
+                    entry_k, exit_k, gap = 0, 1, d0
+                else:
+                    entry_k, exit_k, gap = 1, 0, d1
+                s_start = cum_s + gap
+                s_end = s_start + lk.Length
+                segs.append((pk, lk, entry_k, exit_k, s_start, s_end))
+                prev_exit_pt = lk.GetEndPoint(exit_k)
+                cum_s = s_end
+
+        total_len = segs[-1][5]
+        self.total = total_len
+        if total_len <= 0:
+            return
+
+        # 2) Build forbidden zones around every junction / fitting gap and connected outer ends
+        clr_ft = self.clr_ft
+        raw_zones = []
+        # Outer start of Pipe 1 if connected to a fitting
+        if clr_ft > 0 and _end_has_fitting(segs[0][0], segs[0][2]):
+            raw_zones.append((0.0, min(clr_ft, total_len)))
+        # Every internal pipe-to-pipe junction (including the physical fitting body gap)
+        for i in range(len(segs) - 1):
+            z_a = max(0.0, segs[i][5] - clr_ft)
+            z_b = min(total_len, segs[i + 1][4] + clr_ft)
+            raw_zones.append((z_a, z_b))
+        # Outer end of last pipe if connected to a fitting
+        self.end_has_fit = _end_has_fitting(segs[-1][0], segs[-1][3])
+        if clr_ft > 0 and self.end_has_fit:
+            raw_zones.append((max(0.0, total_len - clr_ft), total_len))
+
+        self.zones = _merge_intervals(raw_zones)
+
+    def find_zone(self, s):
+        """Return `(z0, z1)` if `s` is strictly inside a forbidden zone (the zones include the
+        physical fitting gaps). The zone edges themselves are valid spots."""
+        for z0, z1 in self.zones:
+            if z0 + 1e-6 < s < z1 - 1e-6:
+                return (z0, z1)
+        return None
+
+    def spot(self, s):
+        """Map path coordinate `s` onto `(pipe, local_dist)`, or None if not on a pipe."""
+        total_len = self.total
+        if s < -1e-6 or s > total_len + 1e-6:
+            return None
+        s = min(max(s, 0.0), total_len)
+        for pk, lk, entry_k, _, s0, s1 in self.segs:
+            if s0 - 1e-6 <= s <= s1 + 1e-6:
+                u = min(max(s - s0, 0.0), lk.Length)
+                local_d = u if entry_k == 0 else (lk.Length - u)
+                return (pk, local_d)
+        return None
+
+    def s_of(self, pipe_uid, local_d):
+        """Path coordinate of the spot `local_d` (feet from the pipe's start) on a pipe of the
+        path, or None when the pipe is not on the path."""
+        for pk, lk, entry_k, _, s0, s1 in self.segs:
+            if pk.UniqueId == pipe_uid:
+                d = min(max(float(local_d), 0.0), lk.Length)
+                u = d if entry_k == 0 else (lk.Length - d)
+                return s0 + u
+        return None
+
+
 def plan_continuous_path(ordered_pipes, starting_distance, spacing, fitting_clearance=mm(100),
                          end_support=False, first_click_pt=None, skip_existing=None,
                          min_gap=mm(150), mount="ceiling"):
@@ -2298,102 +2459,15 @@ def plan_continuous_path(ordered_pipes, starting_distance, spacing, fitting_clea
       from that shifted spot (falls back to `fitting_clearance` after the fitting only when
       backward would collide with the previous support).
     Returns `(plan, vertical_skipped, short_skipped)`."""
-    valid = []
-    vertical = short = 0
-    for p in ordered_pipes:
-        line = pipe_line(p) if is_pipe(p) else None
-        if line is None:
-            continue
-        if is_vertical(line) != (mount == "riser"):
-            vertical += 1
-            continue
-        if line.Length < mm(20):
-            short += 1
-            continue
-        valid.append((p, line))
-
-    if not valid:
+    geom = PathGeom(ordered_pipes, first_click_pt, fitting_clearance, mount)
+    vertical, short = geom.vertical, geom.short
+    if not geom.segs or geom.total <= 0:
         return [], vertical, short
-
-    # 1) Orient each pipe along the path: (pipe, line, entry_idx, exit_idx, s_start, s_end)
-    segs = []
-    if len(valid) == 1:
-        p0, l0 = valid[0]
-        e0, e1 = l0.GetEndPoint(0), l0.GetEndPoint(1)
-        if first_click_pt is not None and (first_click_pt - e1).GetLength() < (first_click_pt - e0).GetLength():
-            entry_idx, exit_idx = 1, 0
-        else:
-            entry_idx, exit_idx = 0, 1
-        segs.append((p0, l0, entry_idx, exit_idx, 0.0, l0.Length))
-    else:
-        p0, l0 = valid[0]
-        p1, l1 = valid[1]
-        best_pair = None
-        for a in (0, 1):
-            for b in (0, 1):
-                d_ab = (l0.GetEndPoint(a) - l1.GetEndPoint(b)).GetLength()
-                if best_pair is None or d_ab < best_pair[0]:
-                    best_pair = (d_ab, a, b)
-        exit0 = best_pair[1]
-        entry0 = 1 - exit0
-        segs.append((p0, l0, entry0, exit0, 0.0, l0.Length))
-        prev_exit_pt = l0.GetEndPoint(exit0)
-        cum_s = l0.Length
-
-        for pk, lk in valid[1:]:
-            d0 = (lk.GetEndPoint(0) - prev_exit_pt).GetLength()
-            d1 = (lk.GetEndPoint(1) - prev_exit_pt).GetLength()
-            if d0 <= d1:
-                entry_k, exit_k, gap = 0, 1, d0
-            else:
-                entry_k, exit_k, gap = 1, 0, d1
-            s_start = cum_s + gap
-            s_end = s_start + lk.Length
-            segs.append((pk, lk, entry_k, exit_k, s_start, s_end))
-            prev_exit_pt = lk.GetEndPoint(exit_k)
-            cum_s = s_end
-
-    total_len = segs[-1][5]
-    if total_len <= 0:
-        return [], vertical, short
-
-    # 2) Build forbidden zones around every junction / fitting gap and connected outer ends
-    clr_ft = max(0.0, float(fitting_clearance))
-    raw_zones = []
-    # Outer start of Pipe 1 if connected to a fitting
-    if clr_ft > 0 and _end_has_fitting(segs[0][0], segs[0][2]):
-        raw_zones.append((0.0, min(clr_ft, total_len)))
-    # Every internal pipe-to-pipe junction (including the physical fitting body gap)
-    for i in range(len(segs) - 1):
-        z_a = max(0.0, segs[i][5] - clr_ft)
-        z_b = min(total_len, segs[i + 1][4] + clr_ft)
-        raw_zones.append((z_a, z_b))
-    # Outer end of last pipe if connected to a fitting
-    end_has_fit = _end_has_fitting(segs[-1][0], segs[-1][3])
-    if clr_ft > 0 and end_has_fit:
-        raw_zones.append((max(0.0, total_len - clr_ft), total_len))
-
-    zones = _merge_intervals(raw_zones)
-
-    def _find_zone(s):
-        """Return `(z0, z1)` if `s` is strictly inside a forbidden zone (the zones include the
-        physical fitting gaps). The zone edges themselves are valid spots."""
-        for z0, z1 in zones:
-            if z0 + 1e-6 < s < z1 - 1e-6:
-                return (z0, z1)
-        return None
-
-    def _to_pipe_spot(s):
-        """Map path coordinate `s` onto `(pipe, local_dist)`, or None if not on a pipe."""
-        if s < -1e-6 or s > total_len + 1e-6:
-            return None
-        s = min(max(s, 0.0), total_len)
-        for pk, lk, entry_k, _, s0, s1 in segs:
-            if s0 - 1e-6 <= s <= s1 + 1e-6:
-                u = min(max(s - s0, 0.0), lk.Length)
-                local_d = u if entry_k == 0 else (lk.Length - u)
-                return (pk, local_d)
-        return None
+    total_len = geom.total
+    clr_ft = geom.clr_ft
+    end_has_fit = geom.end_has_fit
+    _find_zone = geom.find_zone
+    _to_pipe_spot = geom.spot
 
     # 3) Walk the continuous path: Starting distance ONCE -> fixed spacing with reset on shift
     s_positions = []
@@ -2500,21 +2574,83 @@ def _solids(inst):
     return out
 
 
+MEP_CATS = [DB.BuiltInCategory.OST_DuctCurves, DB.BuiltInCategory.OST_DuctFitting,
+            DB.BuiltInCategory.OST_FlexDuctCurves, DB.BuiltInCategory.OST_CableTray,
+            DB.BuiltInCategory.OST_CableTrayFitting, DB.BuiltInCategory.OST_Conduit,
+            DB.BuiltInCategory.OST_ConduitFitting, DB.BuiltInCategory.OST_PipeCurves,
+            DB.BuiltInCategory.OST_PipeFitting, DB.BuiltInCategory.OST_FlexPipeCurves]
+
+
 class ClashChecker(object):
-    def __init__(self, doc, bbox=None):
+    """Clash of a support with the structure (and, with `mep=True`, ducts / trays / conduits /
+    other pipes). `ignore_ids` (int ids, host model only) are never reported: the pipes of the
+    support's own path and its trapeze partners."""
+
+    def __init__(self, doc, bbox=None, mep=False, ignore_ids=()):
         self.doc = doc
-        self.flt = DB.ElementMulticategoryFilter(List[DB.BuiltInCategory](CLASH_CATS))
+        cats = CLASH_CATS + MEP_CATS if mep else CLASH_CATS
+        self.flt = DB.ElementMulticategoryFilter(List[DB.BuiltInCategory](cats))
         self.bbox = bbox
+        self.mep = mep
+        self.ignore = set(int(i) for i in (ignore_ids or ()))
         self._zone = {}
         self.targets = [(doc, None, u"this model")]
+        self.unloaded = []          # links that are not loaded: a clash with them cannot be seen
         for li in DB.FilteredElementCollector(doc).OfClass(DB.RevitLinkInstance):
-            if _link_has_structure(li, bbox):
+            if li.GetLinkDocument() is None:
+                try:
+                    self.unloaded.append(li.Name)
+                except Exception:
+                    self.unloaded.append(u"a link")
+                continue
+            if _link_has_structure(li, bbox) or (mep and _link_has_structure(li, bbox, MEP_CATS)):
                 ld = li.GetLinkDocument()
                 if ld is not None:
                     self.targets.append((ld, li.GetTotalTransform().Inverse, ld.Title))
 
     def hits(self, inst):
         """['<model>: <category> <type>', ...] for everything the support cuts into."""
+        return self.check(inst)[0]
+
+    def box_free(self, inst, offset):
+        """Cheap pre-test, no Regenerate: True when the support's current bounding box moved
+        by `offset` (XYZ) touches no element box of the cached work zone. A False only means
+        'maybe clashing' (boxes are coarse); a True means the real solid test can be skipped
+        only for elements outside the box, so callers still run hits() after moving."""
+        bb = None
+        for el in with_parts(inst):
+            b = el.get_BoundingBox(None)
+            if b is None:
+                continue
+            if bb is None:
+                bb = [b.Min.X, b.Min.Y, b.Min.Z, b.Max.X, b.Max.Y, b.Max.Z]
+            else:
+                bb = [min(bb[0], b.Min.X), min(bb[1], b.Min.Y), min(bb[2], b.Min.Z),
+                      max(bb[3], b.Max.X), max(bb[4], b.Max.Y), max(bb[5], b.Max.Z)]
+        if bb is None:
+            return True
+        eps = mm(0.3)
+        box = DB.BoundingBoxXYZ()
+        box.Min = DB.XYZ(bb[0] + offset.X + eps, bb[1] + offset.Y + eps, bb[2] + offset.Z + eps)
+        box.Max = DB.XYZ(bb[3] + offset.X - eps, bb[4] + offset.Y - eps, bb[5] + offset.Z - eps)
+        own = set(id_int(e.Id) for e in with_parts(inst)) | self.ignore
+        for ti, (d, inv, name) in enumerate(self.targets):
+            try:
+                if ti not in self._zone:
+                    self._zone[ti] = _read_zone(d, inv, self.flt, self.bbox)
+                ol = _transformed_outline(box, inv)
+                for el in _touching(self._zone[ti], ol.MinimumPoint, ol.MaximumPoint):
+                    if inv is not None or id_int(el.Id) not in own:
+                        return False
+            except Exception:
+                return False
+        return True
+
+    def check(self, inst):
+        """(hits, sure). sure is False when the answer cannot be trusted: a link is not
+        loaded, the support has no geometry, or reading a model failed. Then an empty
+        hit list does not mean the clash is gone."""
+        sure = not self.unloaded
         bb = None
         for el in with_parts(inst):        # nested shared parts have their own box
             b = el.get_BoundingBox(None)
@@ -2527,7 +2663,7 @@ class ClashChecker(object):
                 bb.Min = DB.XYZ(min(bb.Min.X, b.Min.X), min(bb.Min.Y, b.Min.Y), min(bb.Min.Z, b.Min.Z))
                 bb.Max = DB.XYZ(max(bb.Max.X, b.Max.X), max(bb.Max.Y, b.Max.Y), max(bb.Max.Z, b.Max.Z))
         if bb is None:
-            return []
+            return [], False
         # Shrink overall bbox by 0.3 mm to ignore pure grazing and quickly find candidate elements
         eps = mm(0.3)
         if bb.Max.X - bb.Min.X <= 2 * eps or bb.Max.Y - bb.Min.Y <= 2 * eps or bb.Max.Z - bb.Min.Z <= 2 * eps:
@@ -2544,7 +2680,7 @@ class ClashChecker(object):
                 if ti not in self._zone:
                     self._zone[ti] = _read_zone(d, inv, self.flt, self.bbox)
                 box = _transformed_outline(shrunk, inv)
-                own = set(id_int(e.Id) for e in with_parts(inst)) if inv is None else set()
+                own = (set(id_int(e.Id) for e in with_parts(inst)) | self.ignore) if inv is None else set()
                 cands = [el.Id for el in _touching(self._zone[ti], box.MinimumPoint, box.MaximumPoint)
                          if id_int(el.Id) not in own]
                 if not cands:
@@ -2552,7 +2688,7 @@ class ClashChecker(object):
                 if ss is None:
                     ss = _solids(inst)
                     if not ss:
-                        return []
+                        return [], False
                 cand_list = List[DB.ElementId](cands)
                 for s in ss:
                     local = s if inv is None else DB.SolidUtils.CreateTransformed(s, inv)
@@ -2563,8 +2699,8 @@ class ClashChecker(object):
                         out.add(u"{}: {} {}".format(name, el.Category.Name,
                                                     DB.Element.Name.GetValue(t) if t else u""))
             except Exception:
-                pass
-        return sorted(out)
+                sure = False
+        return sorted(out), sure
 
 
 def shift_off_clash(placer, checker, inst, pipe, dist, partners=None, others=(),

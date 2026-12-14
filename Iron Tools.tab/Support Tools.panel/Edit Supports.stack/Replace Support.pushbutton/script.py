@@ -5,7 +5,7 @@ sit on the same pipes at the same spots, sized and hung from the structure again
 # ---------------------------------------------------------------
 # Steps
 # 1) Which supports: the selected ones (or the ones on selected pipes), all of them,
-#    or pick them now. Only supports placed by Support Generator can be replaced.
+#    the ones visible in the active view, or pick them now. Only supports placed by Support Generator can be replaced.
 # 2) Choose the new family (or "+ Add family..." for one of your own).
 # 3) Every support is rebuilt with the new family at the same spot on its pipe: size,
 #    rotation and rod length are worked out again. Comments, Mark and workset are kept.
@@ -32,12 +32,13 @@ if not everything:
     script.exit()
 
 selected = hui.hangers_from_selection(doc, uidoc)
+in_view = hui.hangers_in_view(doc, uidoc.ActiveView, everything)
 store = hg.load_profiles()
 cfg = script.get_config()
 in_use = sorted(set(h.Symbol.Family.Name for h in (selected or everything)))
 values = ui.ask_choices(
     TITLE, subtitle=u"Now in use: " + u", ".join(in_use),
-    groups=[hui.scope_group(selected, len(everything)),
+    groups=[hui.scope_group(selected, len(everything), in_view),
             {"key": "hang", "label": u"Hang from (underside of concrete only)",
              "options": [("both", u"Slabs + beams"), ("floors", u"Slabs only"),
                          ("beams", u"Beams only")],
@@ -54,6 +55,10 @@ values = ui.ask_choices(
     icon=u"hanger", ok_text=u"Replace", width=850, columns=2, max_height=560)
 if not values:
     script.exit()
+if values["scope"] == "view" and not in_view:
+    ui.alert(TITLE, u"No supports from Support Generator are visible in the active view.",
+             "warning", "Nothing to replace")
+    script.exit()
 
 profile, symbol = hui.resolve_family(doc, store, values["family"], edit=values["edit"] == "yes")
 if profile is None:
@@ -64,8 +69,11 @@ cfg.clash = values["clash"]
 cfg.norod_mm = "%g" % values["norod"]
 script.save_config()
 
-hangers = hui.hangers_for_scope(doc, uidoc, values["scope"], selected,
-                                "Replace: select supports, then click Finish")
+if values["scope"] == "view":
+    hangers = in_view
+else:
+    hangers = hui.hangers_for_scope(doc, uidoc, values["scope"], selected,
+                                    "Replace: select supports, then click Finish")
 if not hangers:
     script.exit()
 
@@ -145,12 +153,8 @@ if placer.bad_params:
     details.append(u"Could not set: {}. Check the family settings.".format(
         u", ".join(sorted(placer.bad_params))))
 if placer.problems:
-    details.append(u"{} support(s) failed (listed in the pyRevit output window).".format(
-        len(placer.problems)))
-    out = script.get_output()
-    out.print_md("### Replace Support - problems")
-    for eid, msg in placer.problems:
-        out.print_md(u"- {} : {}".format(out.linkify(eid), msg))
+    details.append(u"{} support(s) failed: {}".format(len(placer.problems), hui.ISSUES_HINT))
+    hui.log_issues(doc, TITLE, u"failed", placer.problems)
 
 hui.select_ids(uidoc, ([i for i, _ in lost] + clashing) or new_ids)
 

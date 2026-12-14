@@ -940,6 +940,37 @@ def confirm(title, headline=u"", details=None, ok_text=u"OK", status=u"warning",
 
 
 # =================================================================
+# Public: card with a few buttons (returns the key of the one clicked)
+# =================================================================
+def ask_buttons(title, headline=u"", details=None, buttons=None, icon=u"hanger", closed=None,
+                width=440):
+    """buttons: [(key, text), ...] left to right; the last one is the main (Enter) button.
+    Closing the card (X) returns `closed`."""
+    buttons = buttons or [(u"ok", u"OK")]
+    parts = []
+    for i, (key, text) in enumerate(buttons):
+        last = i == len(buttons) - 1
+        parts.append(u'<Button x:Name="Btn{i}" Style="{{StaticResource {s}}}" Content="{t}"{m}{d}/>'.format(
+            i=i, s=u"Primary" if last else u"Ghost", t=_esc(text),
+            m=u"" if last else u' Margin="0,0,10,0"', d=u' IsDefault="True"' if last else u""))
+    body = (_details_xaml(details) +
+            u'<StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,22,0,0">' +
+            u"".join(parts) + u'</StackPanel>')
+    win = _build(title, headline, icon if icon in STATUS else u"hanger", body, width=width)
+    state = {"key": closed}
+
+    def _make(key):
+        def _click(s, a):
+            state["key"] = key
+            win.Close()
+        return _click
+    for i, (key, _text) in enumerate(buttons):
+        win.FindName("Btn%d" % i).Click += _make(key)
+    win.ShowDialog()
+    return state["key"]
+
+
+# =================================================================
 # Public: short message (replaces forms.alert / TaskDialog.Show)
 # =================================================================
 def alert(title, message, status=u"warning", headline=None):

@@ -5,7 +5,7 @@ resized, re-levelled or split. Updates position, rotation, size and rod length."
 # ---------------------------------------------------------------
 # Steps
 # 1) Which supports: the selected ones (or the ones on selected pipes), all of them,
-#    or pick them now. Only supports placed by Support Generator can be re-adjusted:
+#    the ones visible in the active view, or pick them now. Only supports placed by Support Generator can be re-adjusted:
 #    each one remembers its pipe.
 # 2) For every support: find its pipe again (also after a split), put the support back at its
 #    saved place along the pipe (a copied support: at the nearest point of the pipe), turn it across the pipe, resize it to the pipe + insulation and run
@@ -34,10 +34,11 @@ if not everything:
     script.exit()
 
 selected = hui.hangers_from_selection(doc, uidoc)
+in_view = hui.hangers_in_view(doc, uidoc.ActiveView, everything)
 cfg = script.get_config()
 values = ui.ask_choices(
     TITLE, subtitle=u"{} support(s) from Support Generator in the model".format(len(everything)),
-    groups=[hui.scope_group(selected, len(everything)),
+    groups=[hui.scope_group(selected, len(everything), in_view),
             {"key": "hang", "label": u"Hang from (underside of concrete only)",
              "options": [("both", u"Concrete slabs + beams"), ("floors", u"Concrete slabs only"),
                          ("beams", u"Concrete beams only")],
@@ -54,8 +55,14 @@ cfg.clash = values["clash"]
 cfg.norod_mm = "%g" % values["norod"]
 script.save_config()
 
-hangers = hui.hangers_for_scope(doc, uidoc, values["scope"], selected,
-                                "Re-adjust: select supports, then click Finish")
+if values["scope"] == "view":
+    hangers = in_view
+    if not hangers:
+        ui.alert(TITLE, u"No supports from Support Generator are visible in the active view.",
+                 "warning", "Nothing to re-adjust")
+else:
+    hangers = hui.hangers_for_scope(doc, uidoc, values["scope"], selected,
+                                    "Re-adjust: select supports, then click Finish")
 if not hangers:
     script.exit()
 
@@ -76,7 +83,9 @@ for h in hangers:
 
 # where every support belongs now (read only), to crop the search to that zone
 owners = hg.saved_owners(doc)
-located = [(h,) + tuple(hg.locate(doc, h, owners)) for h in hangers]
+# a support locked by Fix Spacing (moved by hand) keeps the place you gave it: no owners
+located = [(h,) + tuple(hg.locate(doc, h, None if (hg.read_stamp(h) or {}).get("lock") else owners))
+           for h in hangers]
 zone = hg.compute_work_bbox([(pipe, dist) for _, pipe, dist in located if pipe is not None])
 
 finder = hg.StructureFinder(doc, zone, use_floors, use_beams)
@@ -143,11 +152,8 @@ if no_profile:
 if bad:
     details.append(u"Could not set: {}.".format(u", ".join(sorted(bad))))
 if problems:
-    details.append(u"{} support(s) failed (listed in the pyRevit output window).".format(len(problems)))
-    out = script.get_output()
-    out.print_md("### Re-adjust Supports - problems")
-    for eid, msg in problems:
-        out.print_md(u"- {} : {}".format(out.linkify(eid), msg))
+    details.append(u"{} support(s) failed: {}".format(len(problems), hui.ISSUES_HINT))
+    hui.log_issues(doc, TITLE, u"failed", problems)
 
 if changed + same == 0:
     status, headline = "error", "No supports were re-adjusted"

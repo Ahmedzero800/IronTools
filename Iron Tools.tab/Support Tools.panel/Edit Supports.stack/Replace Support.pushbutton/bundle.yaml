@@ -2,5 +2,6 @@ title: Replace Support
 tooltip: >-
   Swap supports for another support family in one go (or + Add family for one of your own).
   The new supports sit at the same spots on their pipes, sized and hung from the structure again.
+  Work on selected supports, the active view only or the whole model.
   Comments, Mark and workset are kept. One Ctrl+Z undoes everything.
 author: IronTools

@@ -10,6 +10,8 @@ where you click, sized to the pipe and its insulation, with the rod reaching the
 # 2) Continuous path: click the pipes of the run one by one. The starting distance counts once,
 #    at the start of the first pipe; the spacing then runs on over tees and reducers. A support
 #    that would land on a fitting moves back before it and the spacing restarts from there.
+#    Esc ends a path; a small card then offers Next path / Place supports / Cancel all, so many
+#    paths are picked in one go. Each path gets its own starting distance and spacing.
 #    Along the pipes: supports at distance A from each pipe end, evenly spread in between,
 #    never more than B apart.
 #    Select the point: every click (with snaps) drops an orange marker, Esc places them all.
@@ -19,6 +21,7 @@ where you click, sized to the pipe and its insulation, with the rod reaching the
 # ---------------------------------------------------------------
 
 from pyrevit import revit, DB, script, forms
+from System import Guid
 import irontools_ui as ui
 import hangergen as hg
 import hangergen_ui as hui
@@ -70,7 +73,7 @@ groups = [
 fields = [
     {"key": "start", "label": u"Starting distance", "unit": u"mm",
      "value": cfg.get_option("start_mm", "100"), "show_for": ("mode", [PATH]),
-     "hint": u"Once only, from the start of the first pipe you click"},
+     "hint": u"Once per path, from the start of its first pipe"},
     {"key": "spacing", "label": u"Support spacing", "unit": u"mm",
      "value": cfg.get_option("spacing_mm", "3000"), "show_for": ("mode", [PATH]),
      "hint": u"Runs on over tees and reducers along the whole path"},
@@ -95,7 +98,7 @@ subtitle = (u"{} run(s) selected".format(len(selected)) if selected
             else u"Nothing selected: you pick the pipes / ducts / cable trays next")
 values = ui.ask_choices(TITLE, subtitle=subtitle, groups=groups, fields=fields,
                         note=u"Choose the Pipe, Duct or Cable tray tab, then the support. Continuous "
-                             u"path: click the runs in order, then press Esc. Select the point: mark "
+                             u"path: click the runs in order, press Esc, then pick the next path or place them all. Select the point: mark "
                              u"all the spots, then press Esc. Supports end 1 mm before the structure "
                              u"(this model or any link). Pipes, ducts and trays are never changed.",
                         icon=u"hanger", ok_text=u"Place supports", width=850, columns=2,
@@ -136,19 +139,28 @@ gwidth = hg.mm(max(values["gwidth"], 100))
 existing = hg.existing_stations(doc) if values["skip"] == "yes" and mode != MANUAL else {}
 vertical = short = 0
 mates = {}
+path_ids = []       # Continuous path: bus id of every plan item (Fix Spacing reads it)
 try:
     if mode == PATH:
-        pipes, first_pt = hui.pick_path(doc, uidoc, mount, kind)
-        if not pipes:
+        # several paths in one go; each path gets its own starting distance and spacing
+        paths = hui.pick_paths(doc, uidoc, mount, kind, TITLE)
+        if not paths:
             script.exit()
-        plan, vertical, short = hg.plan_continuous_path(
-            pipes, hg.mm(values["start"]), hg.mm(values["spacing"]), hg.mm(values["clear"]),
-            end_support=values["end"] == "yes", first_click_pt=first_pt, skip_existing=existing,
-            mount=mount)
-        if multi:       # the runs beside the path: every run of this kind in the view
+        plan = []
+        for pipes, first_pt in paths:
+            part, v, s = hg.plan_continuous_path(
+                pipes, hg.mm(values["start"]), hg.mm(values["spacing"]), hg.mm(values["clear"]),
+                end_support=values["end"] == "yes", first_click_pt=first_pt,
+                skip_existing=existing, mount=mount)
+            plan += part
+            path_ids += [str(Guid.NewGuid())[:8]] * len(part)
+            vertical += v
+            short += s
+        if multi:       # the runs beside the paths: every other run of this kind in the view
             near = list(DB.FilteredElementCollector(doc, uidoc.ActiveView.Id)
                         .WherePasses(hg.run_filter(kind)).WhereElementIsNotElementType())
-            path_ids = set(hg.id_int(p.Id) for p in pipes)
+            # runs picked in any path get their own supports, so they never ride on another trapeze
+            path_ids = set(hg.id_int(p.Id) for pipes, _pt in paths for p in pipes)
             near = [r for r in near if hg.id_int(r.Id) not in path_ids]
             for i, (p, d) in enumerate(plan):
                 mates[i] = hg.find_partners(p, d, near, gwidth)
@@ -197,7 +209,8 @@ def place_all(tick=None):
     for i, (pipe, dist) in enumerate(plan):
         if tick and tick(i):
             break
-        inst = placer.place(pipe, dist, mates.get(i))
+        inst = placer.place(pipe, dist, mates.get(i),
+                            path=path_ids[i] if i < len(path_ids) else None)
         if inst:
             created.append(inst.Id)
             if mates.get(i):
@@ -249,6 +262,8 @@ else:
 tgroup.Assimilate()         # placing + moving off clashes = one Ctrl+Z
 info = [n for n in notes if u"moved along" in n]
 details += [n for n in notes if n not in info]
+if mode == PATH and len(paths) > 1:
+    info.append(u"{} paths, each with its own starting distance and spacing.".format(len(paths)))
 if grouped[0]:
     info.append(u"{} trapeze(s) carry more than one {}.".format(grouped[0], what))
 hui.select_ids(uidoc, clashing or created)
@@ -267,12 +282,8 @@ if placer.bad_params:
     details.append(u"Could not set: {}. Check the family settings.".format(
         u", ".join(sorted(placer.bad_params))))
 if placer.problems:
-    details.append(u"{} support(s) failed (listed in the pyRevit output window).".format(
-        len(placer.problems)))
-    out = script.get_output()
-    out.print_md("### Support Generator - problems")
-    for pid, msg in placer.problems:
-        out.print_md(u"- {} : {}".format(out.linkify(pid), msg))
+    details.append(u"{} support(s) failed: {}".format(len(placer.problems), hui.ISSUES_HINT))
+    hui.log_issues(doc, TITLE, u"failed", placer.problems)
 
 if not plan and not details:
     details.append(u"There is no free spot: the pipes already have supports there, or the path is "

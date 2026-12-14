@@ -1,0 +1,6 @@
+title: Fix Spacing
+tooltip: >-
+  Keep every span of a run at or under a max after you moved supports by hand.
+  Moved supports stay; the others are re-spaced, missing ones are added and moved off clashes.
+  Pick the runs, or fix every run inside the active view. One Ctrl+Z.
+author: IronTools

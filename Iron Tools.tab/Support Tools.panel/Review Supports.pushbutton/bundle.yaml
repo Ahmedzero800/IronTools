@@ -1,0 +1,9 @@
+title: Review Supports
+tooltip: >-
+  One list of every support that needs a look: clashes with the structure or walls, supports that
+  could not be placed, supports Fix Spacing added, spans over the limit, and supports that no longer
+  fit their pipe. Beside each one choose Open, Postponed or Approved, and add a note.
+  Saved in the model, so your team sees it after a sync. The window stays open while you work.
+author: IronTools
+engine:
+  persistent: true
