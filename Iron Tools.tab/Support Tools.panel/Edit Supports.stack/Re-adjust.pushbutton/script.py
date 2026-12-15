@@ -83,7 +83,7 @@ for h in hangers:
 
 # where every support belongs now (read only), to crop the search to that zone
 owners = hg.saved_owners(doc)
-# a support locked by Fix Spacing (moved by hand) keeps the place you gave it: no owners
+# a support locked by Fix Spacing or Review Supports keeps the place you gave it: no owners
 located = [(h,) + tuple(hg.locate(doc, h, None if (hg.read_stamp(h) or {}).get("lock") else owners))
            for h in hangers]
 zone = hg.compute_work_bbox([(pipe, dist) for _, pipe, dist in located if pipe is not None])

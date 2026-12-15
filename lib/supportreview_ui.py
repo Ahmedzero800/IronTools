@@ -5,7 +5,8 @@
                        button brings the open window to the front.
 
 One list with every support that needs a look (see supportreview.py for the problems). Beside each
-one: zoom, re-adjust when it is off its pipe, a note, and its status: Open / Postponed / Approved.
+one: zoom, re-adjust when it is off its pipe, lock it where it is, a note, and its status:
+Open / Postponed / Approved.
 Everything that touches Revit runs through an ExternalEvent."""
 import datetime
 import time
@@ -32,14 +33,19 @@ ST_COL = {sr.OPEN: u"#FF8FA0", sr.POSTPONED: u"#F5A524", sr.APPROVED: u"#4ADE80"
 RE_COL = {"clash": (u"#33F04461", u"#FF9AA8"), "failed": (u"#33F04461", u"#FF9AA8"),
           "added": (u"#338B6CFA", u"#C9B8FF"), "span": (u"#33F5A524", u"#FFC966"),
           "off": (u"#333B82F6", u"#9CC2FF")}
-COLS = [34, 100, None, 220, 104, 78, 136]       # px; None = the rest
-HEADS = [u"", u"Support", u"Problem", u"Note", u"", u"", u"Status"]
+COLS = [34, 100, None, 220, 104, 92, 78, 136]       # px; None = the rest
+HEADS = [u"", u"Support", u"Problem", u"Note", u"", u"", u"", u"Status"]
+LOCK, UNLOCK = u"Lock ticked", u"Unlock ticked"
+LOCK_TIP = (u"Locked where it is: Re-adjust and Fix Spacing keep it at this place along the pipe "
+            u"(its height, size and rod still follow the pipe). Click to unlock.")
+UNLOCK_TIP = (u"Lock it where it is now, after you moved it off a clash: Re-adjust and Fix Spacing "
+              u"will not take it back (its height, size and rod still follow the pipe).")
 
 _MAIN = u"""
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
-        ResizeMode="CanResizeWithGrip" Width="1180" Height="720" MinWidth="980" MinHeight="460"
+        ResizeMode="CanResizeWithGrip" Width="1260" Height="720" MinWidth="1060" MinHeight="460"
         WindowStartupLocation="CenterScreen" ShowInTaskbar="True" FontFamily="Segoe UI"
         Title="Review Supports">
   <Window.Resources>__RES__</Window.Resources>
@@ -87,7 +93,7 @@ _MAIN = u"""
             <Button x:Name="SelBtn" Style="{StaticResource Chip}" Content="Select in Revit"
                     ToolTip="Select the ticked supports in Revit"/>
             <ComboBox x:Name="BulkCombo" Style="{StaticResource Combo}" Width="170"
-                      ToolTip="Give every ticked support the same status"/>
+                      ToolTip="Give every ticked support the same status, or lock / unlock them"/>
           </StackPanel>
         </Grid>
       </Border>
@@ -185,7 +191,7 @@ class ReviewWindow(object):
         f("DocName").Text = doc.Title
 
         cmu._fill_combo(f("ReasonCombo"), [u"All problems"] + [t for _, t in sr.REASONS])
-        cmu._fill_combo(f("BulkCombo"), [u"Set ticked to..."] + sr.STATUSES)
+        cmu._fill_combo(f("BulkCombo"), [u"Set ticked to..."] + sr.STATUSES + [LOCK, UNLOCK])
         _columns(f("HeadRow"))
         self.all_chk = CheckBox()
         self.all_chk.Style = self.win.FindResource("Check")
@@ -354,6 +360,7 @@ class ReviewWindow(object):
             if words:
                 rec = r.get("rec") or {}
                 hay = u" ".join([str(hg.id_int(i)) for i in r["ids"]] + [r["size"], rec.get("note") or u"",
+                                u"locked" if r.get("locked") else u"",
                                 rec.get("user") or u""] + [x["text"] for x in r["reasons"]]).lower()
                 if not all(w in hay for w in words):
                     continue
@@ -407,6 +414,8 @@ class ReviewWindow(object):
         for i in r["ids"]:
             who.Children.Add(_text(str(hg.id_int(i)), u"#FFFFFF", 13.5))
         who.Children.Add(_text(r["size"], u"#7F8BA7", 12))
+        if r.get("locked"):
+            who.Children.Add(_text(u"Locked", u"#F5A524", 11.5))
         put(who, 1)
 
         why = StackPanel()
@@ -456,7 +465,13 @@ class ReviewWindow(object):
         if r["support"] and any(x["code"] == "off" and not x["text"].startswith(u"No pipe") for x in r["reasons"]):
             put(self._chip(u"Re-adjust", u"Put this support back on its pipe: place, size and rod length",
                            self._readjust, r), 4)
-        put(self._chip(u"Zoom", u"Select it in Revit and zoom to it", self._zoom, r), 5)
+        if r["support"]:
+            lk = self._chip(u"Unlock" if r.get("locked") else u"Lock",
+                            LOCK_TIP if r.get("locked") else UNLOCK_TIP, self._lock, r)
+            if r.get("locked"):
+                lk.Foreground = _brush(u"#F5A524")
+            put(lk, 5)
+        put(self._chip(u"Zoom", u"Select it in Revit and zoom to it", self._zoom, r), 6)
 
         st = ComboBox()
         st.Style = self.win.FindResource("Combo")
@@ -464,7 +479,7 @@ class ReviewWindow(object):
         cmu._fill_combo(st, sr.STATUSES, r["status"])
         st.Foreground = _brush(ST_COL[r["status"]])
         st.SelectionChanged += self._safe(self._pick_status, r, st)
-        put(st, 6)
+        put(st, 7)
 
         item = ListBoxItem()
         item.Content = g
@@ -551,7 +566,7 @@ class ReviewWindow(object):
     def _bulk(self):
         combo = self.f("BulkCombo")
         value = cmu._combo_val(combo)
-        if value not in sr.STATUSES:
+        if value not in sr.STATUSES + [LOCK, UNLOCK]:
             return
         self.loading = True
         combo.SelectedIndex = 0
@@ -559,6 +574,13 @@ class ReviewWindow(object):
         rows = self._ticked_rows()
         if not rows:
             self.status(u"Tick the supports first.", True)
+            return
+        if value in (LOCK, UNLOCK):
+            rows = [r for r in rows if r["support"]]
+            if not rows:
+                self.status(u"None of the ticked items is a support.", True)
+                return
+            self._set_lock(rows, value == LOCK)
             return
         self._save(rows, u"{} item(s): {}.".format(len(rows), value), status=value)
 
@@ -632,6 +654,44 @@ class ReviewWindow(object):
             ids = self._alive(rows)
             hui.select_ids(uidoc, ids)
             self.status(u"{} element(s) selected in Revit.".format(len(set(hg.id_int(i) for i in ids))))
+        self._run(job)
+
+    def _lock(self, r):
+        self._set_lock([r], not r.get("locked"))
+
+    def _set_lock(self, rows, on):
+        def job(uidoc):
+            hangers, live = [], []
+            for r in rows:
+                h = self.doc.GetElement(r["ids"][0])
+                if h is not None:
+                    hangers.append(h)
+                    live.append(r)
+            if not hangers:
+                self.status(u"It was deleted. Press Refresh to update the list.", True)
+                return
+            try:
+                n, problems = sr.set_lock(self.doc, hangers, on)
+            except Exception as ex:
+                self.status(u"Not {}. {}".format(u"locked" if on else u"unlocked", ex), True)
+                return
+            bad = set(p.split(u":", 1)[0] for p in problems)
+            for r in live:
+                if str(hg.id_int(r["ids"][0])) not in bad:
+                    r["locked"] = on
+                    if on:
+                        self.ticked.discard(r["key"])
+            self.fill()
+            what = self._name(live[0]) if len(live) == 1 else u"{} support(s)".format(n)
+            if on:
+                done = u"{} is locked where it is. Re-adjust keeps this place and still follows the " \
+                       u"pipe height. Ctrl+Z undoes it.".format(what)
+            else:
+                done = u"{} is unlocked. Ctrl+Z undoes it.".format(what)
+            if problems:
+                self.status((done + u" " if n else u"") + u"Not changed: " + u"; ".join(problems), True)
+            else:
+                self.status(done + (u" Synchronize so your colleagues see it." if self.doc.IsWorkshared else u""))
         self._run(job)
 
     def _readjust(self, r):

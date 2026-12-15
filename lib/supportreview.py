@@ -321,6 +321,7 @@ class Scanner(object):
         stamps = [(h, hg.read_stamp(h) or {}) for h in hg.all_hangers(doc)]
         self.count = len(stamps)
         by_id = dict((hg.id_int(h.Id), h) for h, _ in stamps)
+        locked = set(h.UniqueId for h, st in stamps if st.get("lock"))
         total = 2 * len(stamps) + 1
         rows = {}
 
@@ -328,7 +329,8 @@ class Scanner(object):
             if not reasons:
                 return
             row = rows.setdefault(h.UniqueId, {"key": h.UniqueId, "ids": [h.Id], "size": size,
-                                               "support": True, "reasons": []})
+                                               "support": True, "locked": h.UniqueId in locked,
+                                               "reasons": []})
             row["reasons"].extend(reasons)
 
         # 1) where every support is now, and whether it still fits its pipe
@@ -385,7 +387,7 @@ class Scanner(object):
             row = rows.setdefault(uid, {"key": uid, "ids": [el.Id], "support": uid in
                                         set(h.UniqueId for h in by_id.values()),
                                         "size": hg.size_text(el) + u" mm" if hg.is_pipe(el) else u"-",
-                                        "reasons": []})
+                                        "locked": uid in locked, "reasons": []})
             row["reasons"].extend(_reason("failed", x) for x in texts)
         self.tick(total, total, u"")
         return list(rows.values()) + spans
@@ -454,6 +456,59 @@ def unshared_failed(rows):
         if texts and not texts <= set((row.get("rec") or {}).get("failed") or []):
             out.append(row)
     return out
+
+
+# ---------------------------------------------------------------
+# Lock / unlock supports where they are now
+# ---------------------------------------------------------------
+def set_lock(doc, hangers, on):
+    """Lock supports where they are now (on=True) or unlock them. Locking also saves the place
+    they are at now as their place, so Re-adjust, Fix Spacing and a later unlock never take them
+    back to where they were before (for example into a clash). A locked support keeps its place
+    along the pipe; Re-adjust still follows the pipe height, size and slope.
+    One transaction. Returns (number changed, [problem texts])."""
+    jobs, problems = [], []
+    for h in hangers:
+        st = hg.read_stamp(h)
+        if st is None:
+            problems.append(u"{}: not placed by Support Generator".format(hg.id_int(h.Id)))
+            continue
+        if bool(st.get("lock")) == bool(on):
+            continue
+        if not _editable(doc, h):
+            problems.append(u"{}: a colleague holds it or changed it, synchronize first".format(
+                hg.id_int(h.Id)))
+            continue
+        flags = {"lock": True if on else None}
+        if on:
+            pipe, dist = hg.locate(doc, h)          # no owners: the place it is at now
+            if pipe is None:
+                problems.append(u"{}: {}".format(hg.id_int(h.Id), dist))
+                continue
+            line = hg.pipe_line(pipe)
+            if line is not None:
+                c = line.GetEndPoint(0) + line.Direction * dist
+                flags.update({"pipe": pipe.UniqueId, "d": round(dist, 6), "len": round(line.Length, 6),
+                              "x": round(c.X, 6), "y": round(c.Y, 6)})
+        jobs.append((h, flags))
+    if not jobs:
+        return 0, problems
+    n = 0
+    t = DB.Transaction(doc, u"Review Supports - {}".format(u"lock" if on else u"unlock"))
+    t.Start()
+    try:
+        for h, flags in jobs:
+            if hg.set_flags(h, **flags):
+                n += 1
+            else:
+                problems.append(u"{}: could not be written".format(hg.id_int(h.Id)))
+        if t.Commit() != DB.TransactionStatus.Committed:
+            raise Exception(u"Revit did not accept the change")
+    except Exception:
+        if t.HasStarted() and not t.HasEnded():
+            t.RollBack()
+        raise
+    return n, problems
 
 
 # ---------------------------------------------------------------

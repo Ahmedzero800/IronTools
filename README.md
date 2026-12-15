@@ -41,7 +41,7 @@ Supports for **pipes, ducts and cable trays** placed for you, sized to the run a
 
 It looks in this model **and every loaded link** (structural or architectural). Every support ends **1 mm before** the concrete, floor or wall, measured on its real 3D geometry (anchors and base plates included), so nothing clashes in Navisworks. After each run a clash check (it can be switched off) lists and selects any support that still touches structure or a wall (demolished elements are ignored).
 
-**Re-adjust**: moved, resized, re-levelled or split a pipe? Select the pipes (or the supports) and click Re-adjust: the supports go back to their saved place on their pipes (also when a support itself was dragged away), resize and re-fix to the structure. Supports that Fix Spacing locked after a hand move stay where you put them.
+**Re-adjust**: moved, resized, re-levelled or split a pipe? Select the pipes (or the supports) and click Re-adjust: the supports go back to their saved place on their pipes (also when a support itself was dragged away), resize and re-fix to the structure. Supports that are locked (by Fix Spacing after a hand move, or with **Lock** in Review Supports) stay where you put them along the pipe; their height, size and rod still follow the pipe.
 
 **Replace Support**: swap supports for another family in one go, at the same spots. Comments, Mark and workset are kept.
 
@@ -64,6 +64,7 @@ Re-adjust and Replace Support can also work on the supports **inside the active 
 | Off its pipe | The pipe was moved, resized or deleted |
 
 - Give each one a status (**Open / Postponed / Approved**) and a note. They are saved in the model, so the team sees them after a sync. An approved support opens again when it gets a new problem.
+- **Lock**: moved a support off a clash by hand? Click **Lock** on its row (or tick several and choose *Lock ticked*). It stays at that place: Re-adjust and Fix Spacing never take it back into the clash, while its height, size and rod still follow the pipe if the pipe moves up or down. **Unlock** frees it again (it does not jump back to the old spot). One Ctrl+Z.
 - **Zoom** to a support, or tick several to select them in Revit or change their status together. Filter by problem, by text or by the active view.
 - **Span limits** start at 3660 mm up to DN 32 and 4570 mm above it (NFPA 13, steel pipe). Change them in the window to suit your project and local code; they are saved in the model.
 
