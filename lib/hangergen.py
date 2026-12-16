@@ -136,11 +136,13 @@ def _user_previews_dir():
 
 
 # Ready-made settings that ship with IronTools (lib/support_profiles.json). They hold only the
-# parameter mapping, never a family file or a path: each user keeps the .rfa files in their own
-# library folder, and a built-in profile is offered only when its family can be found.
+# parameter mapping, never a path: each user keeps the .rfa files in their own library folder,
+# and a built-in profile is offered only when its family can be found. A few families also ship
+# as .rfa in lib/support_families, so their cards show on any PC without a library folder.
 _LIB_DIR = os.path.dirname(os.path.abspath(__file__))
 BUILTIN_FILE = os.path.join(_LIB_DIR, u"support_profiles.json")
 BUILTIN_PREVIEWS_DIR = os.path.join(_LIB_DIR, u"support_previews")
+BUILTIN_FAMILIES_DIR = os.path.join(_LIB_DIR, u"support_families")     # .rfa shipped with IronTools
 
 
 def builtin_profiles():
@@ -220,19 +222,27 @@ import re
 _BACKUP_RFA = re.compile(r"\.\d{4}$")       # Revit backups: Family.0001.rfa
 
 
-def library_index(store):
-    """{family name: .rfa path} of every family in the library folder and its sub-folders
-    (e.g. PIPE, DUCT, CT). Revit backup files are skipped."""
-    lib = (store or {}).get("library") or u""
-    out = {}
-    if not lib or not os.path.isdir(lib):
-        return out
-    for root, _dirs, files in os.walk(lib):
+def _scan_rfa(folder, out):
+    """Add {family name: .rfa path} of `folder` and its sub-folders to `out` (first one wins).
+    Revit backup files are skipped."""
+    if not folder or not os.path.isdir(folder):
+        return
+    for root, _dirs, files in os.walk(folder):
         for f in files:
             name, ext = os.path.splitext(f)
             if ext.lower() != u".rfa" or _BACKUP_RFA.search(name):
                 continue
             out.setdefault(name, os.path.join(root, f))
+
+
+def library_index(store, shipped=True):
+    """{family name: .rfa path} of every family in the library folder and its sub-folders
+    (e.g. PIPE, DUCT, CT), then the families that ship with IronTools (lib/support_families).
+    A family of the same name in the library folder wins over the shipped one."""
+    out = {}
+    _scan_rfa((store or {}).get("library") or u"", out)
+    if shipped:
+        _scan_rfa(BUILTIN_FAMILIES_DIR, out)
     return out
 
 
@@ -247,8 +257,9 @@ def family_path(store, profile, index=None):
 
 
 def library_families(store):
-    """Family names (without .rfa) found in the library folder and its sub-folders."""
-    return set(library_index(store).keys())
+    """Family names (without .rfa) found in the library folder and its sub-folders
+    (the families shipped with IronTools are not counted)."""
+    return set(library_index(store, shipped=False).keys())
 
 
 def invalidate_reach_cache(data, family_name):

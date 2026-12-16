@@ -1,5 +1,5 @@
 {
-  "about": "Ready-made Support Tools settings (parameter mapping only) for pipes, ducts and cable trays. The .rfa files are not part of IronTools: put them in your library folder (sub-folders are fine).",
+  "about": "Ready-made Support Tools settings (parameter mapping only) for pipes, ducts and cable trays. The .rfa files are not part of IronTools (except the ones in lib/support_families): put them in your library folder (sub-folders are fine).",
   "profiles": [
     {
       "family": "SUP_PIPE_CLG-H_Clevis",
