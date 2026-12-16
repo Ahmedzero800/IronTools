@@ -698,6 +698,63 @@ def keep_one_type(doc, family, keep):
     return removed
 
 
+# A support takes the category of what it carries: pipe supports are Pipe Accessories, duct
+# supports Duct Accessories. Cable tray supports keep their own category (Revit has no
+# cable tray accessory category), so trays are left out.
+KIND_CATEGORY = {"pipe": DB.BuiltInCategory.OST_PipeAccessory,
+                 "duct": DB.BuiltInCategory.OST_DuctAccessory}
+# Only these categories are switched; a family made on purpose in another category stays.
+_SWITCHABLE_CATS = (DB.BuiltInCategory.OST_GenericModel,
+                    DB.BuiltInCategory.OST_PipeAccessory,
+                    DB.BuiltInCategory.OST_DuctAccessory)
+
+
+class _ReloadFamily(DB.IFamilyLoadOptions):
+    """Reload over the family in the project; keep the project's type values and nested families."""
+    def OnFamilyFound(self, familyInUse, overwriteParameterValues):
+        overwriteParameterValues.Value = False
+        return True
+
+    def OnSharedFamilyFound(self, sharedFamily, familyInUse, source, overwriteParameterValues):
+        source.Value = DB.FamilySource.Project
+        overwriteParameterValues.Value = False
+        return True
+
+
+def support_category_needed(family, kind):
+    """The BuiltInCategory this support family should be switched to, or None if it is fine."""
+    target = KIND_CATEGORY.get(kind)
+    cat = getattr(family, "FamilyCategory", None)
+    if target is None or cat is None:
+        return None
+    cid = id_int(cat.Id)
+    if cid == int(target):
+        return None
+    if cid not in [int(c) for c in _SWITCHABLE_CATS]:
+        return None
+    return target
+
+
+def set_support_category(doc, family, target):
+    """Switch a loaded family to `target` (Pipe / Duct Accessories) and reload it.
+    Must be called with NO transaction open (uses EditFamily). Returns the reloaded Family or None."""
+    name = family.Name
+    fdoc = doc.EditFamily(family)
+    try:
+        t = DB.Transaction(fdoc, "Support category")
+        t.Start()
+        try:
+            fdoc.OwnerFamily.FamilyCategory = DB.Category.GetCategory(fdoc, target)
+            t.Commit()
+        except Exception:
+            t.RollBack()
+            raise
+        fdoc.LoadFamily(doc, _ReloadFamily())
+    finally:
+        fdoc.Close(False)
+    return find_family(doc, name)
+
+
 def family_length_params(doc, family):
     """Names of the length instance parameters that can be set (no formula), read from the family.
     Must be called with NO transaction open (uses EditFamily)."""

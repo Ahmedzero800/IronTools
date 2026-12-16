@@ -224,6 +224,29 @@ def set_library(store):
     return True
 
 
+def fix_support_category(doc, store, profile, family):
+    """Make a pipe support a Pipe Accessory and a duct support a Duct Accessory (not a Generic
+    Model) before it is placed. Built-in and user families alike; cable tray supports are left
+    as they are. The category belongs to the whole family, so supports of it already placed in
+    the project switch too. Returns the family to use (None only if the reload lost it)."""
+    kind = hg.profile_kind(profile)
+    target = hg.support_category_needed(family, kind)
+    if target is None:
+        return family
+    cat_name = u"Pipe Accessories" if kind == "pipe" else u"Duct Accessories"
+    name = family.Name
+    try:
+        fam = hg.set_support_category(doc, family, target)
+    except Exception as err:
+        ui.alert(TITLE, u"'{}' could not be switched to {}:\n{}\n\nIt is used as it is."
+                 .format(name, cat_name, err), "warning", "Support category not changed")
+        return hg.find_family(doc, name)
+    if fam is None:
+        ui.alert(TITLE, u"'{}' was switched to {} but could not be found again in the project."
+                 .format(name, cat_name), "error", "Support family missing")
+    return fam
+
+
 def resolve_family(doc, store, choice, edit=False):
     """Turn a dialog choice (family name, ADD or LIBRARY) into (profile, symbol).
     Shows its own errors."""
@@ -263,6 +286,9 @@ def resolve_family(doc, store, choice, edit=False):
     else:
         store["last"] = profile["family"]
         hg.save_profiles(store)
+    family = fix_support_category(doc, store, profile, family)
+    if family is None:
+        return None, None
     symbol = hg.family_symbol(doc, family, profile.get("type") or u"")
     if symbol is None:
         ui.alert(TITLE, "The support family has no type.", "error")
