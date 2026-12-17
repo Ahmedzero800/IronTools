@@ -27,7 +27,7 @@ import supportclash
 
 OPEN, APPROVED, POSTPONED = u"Open", u"Approved", u"Postponed"
 STATUSES = [OPEN, POSTPONED, APPROVED]
-REASONS = [("clash", u"Clash"), ("mep", u"Hits MEP"), ("failed", u"Not placed"), ("added", u"Added"),
+REASONS = [("clash", u"Clash"), ("mep", u"Hits MEP"), ("gone", u"Clash gone"), ("failed", u"Not placed"), ("added", u"Added"),
            ("span", u"Long span"), ("off", u"Off its pipe")]
 REASON_TEXT = dict(REASONS)
 
@@ -222,6 +222,9 @@ class Scanner(object):
         self.no_run = 0             # supports whose run could not be followed (no span check)
         self.count = 0
         self._all_supports = set()  # int ids of every tool support: never a clash of another
+        self.checked = set()        # UniqueIds checked for clashes (for 'Clash gone')
+        self.unsure = set()         # ... of them without a sure answer
+        self.locked = set()         # ... of them locked
 
     def _placer(self, fam):
         if fam.Name not in self._placers:
@@ -274,11 +277,12 @@ class Scanner(object):
         """Structure ('clash') and MEP ('mep') reasons of a support, from a FastClash."""
         hits, mep, sure = [], [], False
         try:
-            hits, mep, sure = checker.check(h, ignore, _pipe_z(pipe, h))
+            hits, mep, sure = checker.check(h, ignore, _pipe_z(pipe, h), self._tip(h, st))
         except Exception:
             pass
         if not sure:
             self.not_checked += 1
+            self.unsure.add(h.UniqueId)
         out = []
         if hits:
             # "model: Category Type" -> "Category Type (model)", one per line
@@ -289,6 +293,23 @@ class Scanner(object):
         if not out and st.get("review") == "clash" and not sure:
             out.append(_reason("clash", u"Clash found by Fix Spacing (not re-checked)"))
         return out
+
+    def _tip(self, h, st):
+        """(direction, depth) of the end that went into the structure on purpose, or None.
+        From the support's own stamp, so supports placed before the embed keep a full test."""
+        embed_mm = st.get("embed") or 0
+        if embed_mm <= 0:
+            return None
+        placer = self._placer(h.Symbol.Family)
+        mount = placer.mount if placer else "ceiling"
+        if mount == "ceiling" or (mount == "riser" and placer.pf.get("riser_hang")):
+            dirv = DB.XYZ.BasisZ
+        elif mount == "floor":
+            dirv = DB.XYZ.BasisZ.Negate()
+        else:                       # wall: family Y, toward the wall (right when mirrored too)
+            y = h.GetTransform().BasisY
+            dirv = DB.XYZ(y.X, y.Y, 0).Normalize()
+        return dirv, hg.mm(embed_mm + 1.0)
 
     def _ignore(self, h, st, pipes):
         """Never a clash of this support: every tool support, its pipe(s), the pipes of its run
@@ -419,6 +440,9 @@ class Scanner(object):
 
     def _live(self, h, st, pipe, checker, ignore, add):
         size = hg.size_text(pipe) + u" mm" if pipe is not None else u"-"
+        self.checked.add(h.UniqueId)
+        if st.get("lock"):
+            self.locked.add(h.UniqueId)
         got = self.clash_reasons(h, st, checker, ignore, pipe)
         add(h, size, got)
         if st.get("review") == "added":

@@ -26,11 +26,13 @@ import clashmgr_ui as cmu
 import hangergen as hg
 import hangergen_ui as hui
 import supportreview as sr
+import clashgone as cg
 
 TITLE = u"Review Supports"
 _brush = tmu._brush
 ST_COL = {sr.OPEN: u"#FF8FA0", sr.POSTPONED: u"#F5A524", sr.APPROVED: u"#4ADE80"}
 RE_COL = {"clash": (u"#33F04461", u"#FF9AA8"), "mep": (u"#3314B8A6", u"#5EEAD4"),
+          "gone": (u"#334ADE80", u"#86EFAC"),
           "failed": (u"#33F04461", u"#FF9AA8"),
           "added": (u"#338B6CFA", u"#C9B8FF"), "span": (u"#33F5A524", u"#FFC966"),
           "off": (u"#333B82F6", u"#9CC2FF")}
@@ -183,6 +185,7 @@ class ReviewWindow(object):
         self.user = doc.Application.Username or u"?"
         self.rows, self.records = [], {}
         self.ticked = set()             # row keys
+        self.clashed = {}               # supports with a clash since the window opened (Clash gone)
         self.tab = sr.OPEN
         self.in_view = None             # int ids visible in the active view, when that filter is on
         self.closed = self.busy = self.stop = self.loading = False
@@ -319,7 +322,8 @@ class ReviewWindow(object):
         try:
             self.records = sr.load_records(self.doc)
             scan = sr.Scanner(self.doc, self._tick)
-            rows = sr.with_status(scan.scan(self.records), self.records)
+            rows = scan.scan(self.records)
+            rows = sr.with_status(rows + self._gone(rows, scan), self.records)
         except sr.Stopped:
             if not self.closed:
                 self._set_busy(False)
@@ -351,6 +355,13 @@ class ReviewWindow(object):
             self._read_view(uidoc)
         self.status(u" ".join([self.summary] + notes), bool(notes))
         self.fill()
+
+    def _gone(self, rows, scan):
+        """Remember the supports with a clash; put 'Clash gone' on those moved off it and not
+        locked yet (memory of this window only). Returns the rows it had to add."""
+        cg.remember(rows, self.clashed)
+        return cg.mark(rows, self.clashed, scan.checked, scan.unsure, scan.locked,
+                       lambda key: self.doc.GetElement(key) is not None)
 
     # ---------------- the list ----------------
     def _visible_rows(self, any_status=False):
@@ -691,11 +702,16 @@ class ReviewWindow(object):
                 self.status(u"Not {}. {}".format(u"locked" if on else u"unlocked", ex), True)
                 return
             bad = set(p.split(u":", 1)[0] for p in problems)
-            for r in live:
-                if str(hg.id_int(r["ids"][0])) not in bad:
-                    r["locked"] = on
-                    if on:
-                        self.ticked.discard(r["key"])
+            done_rows = [r for r in live if str(hg.id_int(r["ids"][0])) not in bad]
+            for r in done_rows:
+                r["locked"] = on
+                if on:
+                    self.ticked.discard(r["key"])
+            if on:
+                cg.drop(self.rows, done_rows, self.clashed)     # its 'Clash gone' is answered
+                for r in done_rows:
+                    if r in self.rows:
+                        r["status"], r["reopened"] = sr.status_of(r.get("rec"), r["reasons"])
             self.fill()
             what = self._name(live[0]) if len(live) == 1 else u"{} support(s)".format(n)
             if on:
@@ -729,9 +745,15 @@ class ReviewWindow(object):
             except Exception as ex:
                 self.status(u"Not re-adjusted, nothing changed. {}".format(ex), True)
                 return
-            found = sr.Scanner(self.doc).recheck(hangers)
+            scan = sr.Scanner(self.doc)
+            found = scan.recheck(hangers)
             for h, r in zip(hangers, live):
                 r["reasons"] = found.get(h.UniqueId, []) + [x for x in r["reasons"] if x["code"] == "failed"]
+            for r in self._gone(live, scan):      # every checked support has a row here: none
+                r["rec"] = self.records.get(r["key"])
+                r["status"], r["reopened"] = sr.status_of(r["rec"], r["reasons"])
+                self.rows.append(r)
+            for r in live:
                 if r["reasons"]:
                     r["status"], r["reopened"] = sr.status_of(r["rec"], r["reasons"])
                 else:

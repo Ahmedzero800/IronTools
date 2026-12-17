@@ -9,7 +9,7 @@ pyRevit extension for MEP work in Revit (tested on pyRevit 7 / Revit 2023-2025).
 **Iron Tools tab**
 - **3D MEP Router**: 3D Route, Branch, Settings
 - **Sprinkler Tools**: Align & Connect, Connect Only
-- **Support Tools**: Support Generator, Re-adjust, Replace Support, Fix Spacing *(new)*, Review Supports *(new)*
+- **Support Tools**: Support Generator, Re-adjust, Replace Support, Fix Spacing *(new)*, Review Supports *(new)*, Rod Check *(new)*
 - **Modify Tools**: Lift Elements, Set Height By Ref
 - **Annotation Tools**: Smart Tag
 - **View Tools**: Template Manager
@@ -39,7 +39,7 @@ Supports for **pipes, ducts and cable trays** placed for you, sized to the run a
 | Wall | Nearest wall beside a horizontal pipe | Bracket turned to face the wall |
 | Riser | Nearest wall around a vertical pipe, or the slab above | Clamp / bracket to the wall, or a riser hanger hung from the slab |
 
-It looks in this model **and every loaded link** (structural or architectural). Every support ends **1 mm before** the concrete, floor or wall, measured on its real 3D geometry (anchors and base plates included), so nothing clashes in Navisworks. After each run a clash check (it can be switched off) lists and selects any support that still touches structure or a wall (demolished elements are ignored).
+It looks in this model **and every loaded link** (structural or architectural). Every support goes **40 mm into** the concrete, floor or wall it is fixed to (the anchor), measured on its real 3D geometry; change it per family with *Extra rod length* in the family settings (0 = it ends 1 mm before the structure). Review Supports does not count that end as a clash; anything deeper, or any other part touching the structure, still is. **Navisworks:** give the supports-vs-structure clash test a tolerance of 41 mm or more (or a rule), or it reports every support. Supports placed before this change keep their length until you Re-adjust them. After each run a clash check (it can be switched off) lists and selects any support that still touches structure or a wall (demolished elements are ignored).
 
 **Re-adjust**: moved, resized, re-levelled or split a pipe? Select the pipes (or the supports) and click Re-adjust: the supports go back to their saved place on their pipes (also when a support itself was dragged away), resize and re-fix to the structure. Supports that are locked (by Fix Spacing after a hand move, or with **Lock** in Review Supports) stay where you put them along the pipe; their height, size and rod still follow the pipe.
 
@@ -59,16 +59,28 @@ Re-adjust and Replace Support can also work on the supports **inside the active 
 |---|---|
 | Clash | Touches the structure or a wall |
 | Hits MEP | Its body or rod touches a pipe, duct, cable tray, conduit, fitting, accessory, equipment, air terminal or light (in this model or a loaded link; its own run and sprinklers are not checked) |
+| Clash gone | It had a Clash or Hits MEP while the window is open and you moved it off: **Lock** it there so Re-adjust keeps this place |
 | Not placed | The tools could not place or update it |
 | Added | Added or moved by Fix Spacing, waits for your approval |
 | Long span | Pipes: two neighbour supports further apart than the limit for the pipe size |
 | Off its pipe | The pipe was moved, resized or deleted |
 
 - Give each one a status (**Open / Postponed / Approved**) and a note. They are saved in the model, so the team sees them after a sync. An approved support opens again when it gets a new problem.
-- **Lock**: moved a support off a clash by hand? Click **Lock** on its row (or tick several and choose *Lock ticked*). It stays at that place: Re-adjust and Fix Spacing never take it back into the clash, while its height, size and rod still follow the pipe if the pipe moves up or down. **Unlock** frees it again (it does not jump back to the old spot). One Ctrl+Z.
+- **Lock**: moved a support off a clash by hand? Click **Lock** on its row (or tick several and choose *Lock ticked*). It stays at that place: Re-adjust and Fix Spacing never take it back into the clash, while its height, size and rod still follow the pipe if the pipe moves up or down. **Unlock** frees it again (it does not jump back to the old spot). One Ctrl+Z. While the window stays open, a support you move off its clash stays on the list as *Clash gone* until you lock it (or approve it); it is not kept after you close the window.
 - **Re-adjust ticked**: a pipe moved and many supports are now *Off its pipe*? Tick them and choose *Re-adjust ticked*: they all go back on their pipes at once (place, size and rod), one Ctrl+Z for all. Ticked rows with another problem are skipped. In a workshared model, if a colleague is editing one of them Revit may refuse the whole change: nothing moves, the message says why; untick it or sync and try again.
 - **Zoom** to a support, or tick several to select them in Revit or change their status together. Filter by problem, by text or by the active view.
 - **Span limits** start at 3660 mm up to DN 32 and 4570 mm above it (NFPA 13, steel pipe). Change them in the window to suit your project and local code; they are saved in the model.
+
+**Rod Check**: pipe supports hung from the ceiling whose clear rod is too short to be built. The clear rod runs from the slab or beam face down to the top of the clamp (the part inside the concrete does not count). The rod is told from the family's shape: a part no wider than 30 mm that reaches the slab. The window stays open while you work in Revit.
+
+| List | Meaning |
+|---|---|
+| Short rod | Under 30 mm, or under 50 mm on a fire protection pipe (system classification). Lower the pipe or drop the rod, then **Refresh**: a fixed support leaves the list |
+| Approved | Left as it is on purpose. It opens again if its rod changes by more than 5 mm and is still short |
+| Rod not found | Supports whose rod cannot be told from the shape, by family: check them by eye |
+
+- **Approve** (or tick several and *Approve ticked*), **Zoom**, **Select in Revit**, filter by text or by the active view. **Limits...** changes 30 / 50 mm; statuses and limits are saved in the model, so the team sees them after a sync.
+- Only supports placed by the Support Tools on pipes and hung from the ceiling are checked (no duct, cable tray, floor or wall supports). It only reads the model (a few seconds for hundreds of supports).
 
 **Your support families.** IronTools ships ready settings for a set of pipe, duct and cable tray support families (`lib/support_profiles.json`). The families themselves are not included (except *Ceiling: Supply / drain support*, `SP_Pipe_RMED_PAC_SupportSteel`, whose `.rfa` ships in `lib/support_families` and shows on any PC): choose **Library folder...** in the dialog and point it at the folder with your `.rfa` files (sub-folders such as `PIPE`, `DUCT`, `CT` are fine). A picture with the same name next to an `.rfa` is used as its card. Take an `.rfa` out of the folder and its card goes away. Families whose names match a ready setting appear in the list by themselves (for example `SUP_PIPE_FLR-H_TPost.rfa` shows as *Floor: T-post*). Any other family: **+ Add family...**; the tool guesses which parameters to drive and you check them once. A family you added this way has a small **x** on its card to take it out of the tool again (the ready families have none, and the Revit project is not changed). If a project does not have the family yet, it is loaded from the library folder. Everything is one Ctrl+Z.
 
