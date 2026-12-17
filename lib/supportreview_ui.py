@@ -4,9 +4,11 @@
   show(doc, uidoc)     modeless: keep working in Revit while it is open. A second click on the
                        button brings the open window to the front.
 
-One list with every support that needs a look (see supportreview.py for the problems). Beside each
-one: zoom, re-adjust when it is off its pipe, lock it where it is, a note, and its status:
-Open / Postponed / Approved.
+Cards on top count each problem (click one to show only it). One list with every support that
+needs a look (see supportreview.py for the problems); supports with exactly the same problems and
+status are one group row (see reviewgroups.py). Each row shows the one action that fits it
+(Re-adjust, Lock or Zoom), a note and its status: Open / Postponed / Approved; right-click has
+the rest, double-click zooms.
 Everything that touches Revit runs through an ExternalEvent."""
 import datetime
 import time
@@ -15,8 +17,11 @@ import System
 from System.Windows import Visibility, Thickness, VerticalAlignment, HorizontalAlignment, TextWrapping, \
     GridLength, GridUnitType, CornerRadius
 from System.Windows.Markup import XamlReader
+from System.Windows import TextTrimming, FontWeights
+from System.Windows.Media import VisualTreeHelper
 from System.Windows.Controls import (Grid, ColumnDefinition, TextBlock, CheckBox, Button, ListBoxItem, ComboBox,
-                                     StackPanel, Orientation, Border, RadioButton)
+                                     StackPanel, Orientation, Border, ContextMenu, MenuItem)
+from System.Windows.Controls.Primitives import ButtonBase
 from System.Collections.Generic import List
 
 from pyrevit import DB
@@ -27,6 +32,7 @@ import hangergen as hg
 import hangergen_ui as hui
 import supportreview as sr
 import clashgone as cg
+import reviewgroups as rg
 
 TITLE = u"Review Supports"
 _brush = tmu._brush
@@ -36,20 +42,18 @@ RE_COL = {"clash": (u"#33F04461", u"#FF9AA8"), "mep": (u"#3314B8A6", u"#5EEAD4")
           "failed": (u"#33F04461", u"#FF9AA8"),
           "added": (u"#338B6CFA", u"#C9B8FF"), "span": (u"#33F5A524", u"#FFC966"),
           "off": (u"#333B82F6", u"#9CC2FF")}
-COLS = [34, 100, None, 220, 104, 92, 78, 136]       # px; None = the rest
-HEADS = [u"", u"Support", u"Problem", u"Note", u"", u"", u"", u"Status"]
+COLS = [34, 140, None, 40, 118, 136]       # px; None = the rest
+HEADS = [u"", u"Support", u"Problem", u"", u"", u"Status"]
 LOCK, UNLOCK = u"Lock ticked", u"Unlock ticked"
 READJUST = u"Re-adjust ticked"
 LOCK_TIP = (u"Locked where it is: Re-adjust and Fix Spacing keep it at this place along the pipe "
-            u"(its height, size and rod still follow the pipe). Click to unlock.")
+            u"(its height, size and rod still follow the pipe).")
 UNLOCK_TIP = (u"Lock it where it is now, after you moved it off a clash: Re-adjust and Fix Spacing "
               u"will not take it back (its height, size and rod still follow the pipe).")
-
-
-def _can_readjust(r):
-    """A support off a pipe it still finds: the rows that show the Re-adjust button."""
-    return bool(r["support"]) and any(
-        x["code"] == "off" and not x["text"].startswith(u"No pipe") for x in r["reasons"])
+READJUST_TIP = u"Put it back on its pipe: place, size and rod length"
+ZOOM_TIP = u"Select it in Revit and zoom to it (or double-click the row)"
+REOPENED = u"Approved before, new problem since"
+GROUP_BACK = u"#14FFFFFF"
 
 _MAIN = u"""
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -84,23 +88,24 @@ _MAIN = u"""
         <Button x:Name="CloseBtn" Grid.Column="2" Style="{StaticResource Close}" VerticalAlignment="Top"/>
       </Grid>
 
-      <StackPanel x:Name="Tabs" Grid.Row="1" Orientation="Horizontal" Margin="4,16,0,8"/>
+      <WrapPanel x:Name="Cards" Grid.Row="1" Orientation="Horizontal" Margin="0,16,0,4" MinHeight="10"/>
 
       <Border Grid.Row="2" Style="{StaticResource Card}" Padding="12,8" Margin="0,0,0,10">
         <Grid>
           <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/>
             <ColumnDefinition Width="Auto"/>
           </Grid.ColumnDefinitions>
-          <ComboBox x:Name="ReasonCombo" Style="{StaticResource Combo}" Width="170"/>
-          <Grid Grid.Column="1" Margin="12,0">__SEARCH__</Grid>
+          <Grid Margin="0,0,12,0">__SEARCH__</Grid>
+          <ComboBox x:Name="StatusCombo" Grid.Column="1" Style="{StaticResource Combo}" Width="160" Margin="0,0,16,0"
+                    ToolTip="Show the supports with this status"/>
           <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,16,0"
                       ToolTip="Show only what is visible in the view open in Revit now">
             <CheckBox x:Name="ViewChk" Style="{StaticResource Check}" VerticalAlignment="Center"/>
             <TextBlock Text="Active view only" Foreground="#C8D0E2" FontSize="12.5" Margin="8,0,0,0" VerticalAlignment="Center"/>
           </StackPanel>
           <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
-            <Button x:Name="SelBtn" Style="{StaticResource Chip}" Content="Select in Revit"
+            <Button x:Name="SelBtn" Style="{StaticResource Chip}" Content="Select ticked"
                     ToolTip="Select the ticked supports in Revit"/>
             <ComboBox x:Name="BulkCombo" Style="{StaticResource Combo}" Width="170"
                       ToolTip="Give every ticked support the same status, re-adjust them, or lock / unlock them"/>
@@ -187,7 +192,10 @@ class ReviewWindow(object):
         self.ticked = set()             # row keys
         self.clashed = {}               # supports with a clash since the window opened (Clash gone)
         self.tab = sr.OPEN
-        self.in_view = None             # int ids visible in the active view, when that filter is on
+        self.problem = None             # problem code of the card picked, None = all
+        self.opened = set()             # group keys shown open in the list
+        self.group_chks = []            # (checkbox, row keys) of the group rows in the list
+        self.in_view = None            # int ids visible in the active view, when that filter is on
         self.closed = self.busy = self.stop = self.loading = False
         self.summary = u""
 
@@ -201,7 +209,7 @@ class ReviewWindow(object):
         f = self.f = self.win.FindName
         f("DocName").Text = doc.Title
 
-        cmu._fill_combo(f("ReasonCombo"), [u"All problems"] + [t for _, t in sr.REASONS])
+        cmu._fill_combo(f("StatusCombo"), sr.STATUSES + [u"All"], self.tab)
         cmu._fill_combo(f("BulkCombo"), [u"Set ticked to..."] + sr.STATUSES + [READJUST, LOCK, UNLOCK])
         _columns(f("HeadRow"))
         self.all_chk = CheckBox()
@@ -216,24 +224,13 @@ class ReviewWindow(object):
                 Grid.SetColumn(tb, i)
                 f("HeadRow").Children.Add(tb)
 
-        self.tabs = {}
-        for name in sr.STATUSES + [u"All"]:
-            rb = RadioButton()
-            rb.Style = self.win.FindResource("Tab")
-            rb.GroupName = u"tabs"
-            rb.Content = name
-            rb.IsChecked = name == self.tab
-            rb.Checked += self._safe(self._set_tab, name)
-            f("Tabs").Children.Add(rb)
-            self.tabs[name] = rb
-
         f("Header").MouseLeftButtonDown += self._drag
         f("CloseBtn").Click += lambda s, a: self.win.Close()
         f("RefreshBtn").Click += self._safe(self.refresh)
         f("LimitBtn").Click += self._safe(self._edit_limits)
         f("StopBtn").Click += self._safe(self._stop)
         f("SelBtn").Click += self._safe(self._select_ticked)
-        f("ReasonCombo").SelectionChanged += self._safe(self.fill)
+        f("StatusCombo").SelectionChanged += self._safe(self._set_tab)
         f("BulkCombo").SelectionChanged += self._safe(self._bulk)
         f("ViewChk").Click += self._safe(self._toggle_view)
         tmu._hook_search(f("Search"), f("SearchHint"), self.fill)
@@ -341,6 +338,8 @@ class ReviewWindow(object):
         if scan.no_run:
             notes.append(u"{} support(s): run not followed, spans not checked.".format(scan.no_run))
         self.summary = u"{} support(s) checked.".format(scan.count)
+        self.f("DocName").Text = u"{}  ·  {} checked  ·  {}".format(
+            self.doc.Title, scan.count, System.DateTime.Now.ToString("HH:mm"))
         # what the tools could not place is logged on this PC only: share it through the model
         fresh = sr.unshared_failed(rows)
         if fresh:
@@ -364,15 +363,13 @@ class ReviewWindow(object):
                        lambda key: self.doc.GetElement(key) is not None)
 
     # ---------------- the list ----------------
-    def _visible_rows(self, any_status=False):
-        reason = cmu._combo_val(self.f("ReasonCombo"))
+    def _visible_rows(self, any_status=False, any_problem=False):
         words = (self.f("Search").Text or u"").lower().split()
         out = []
         for r in self.rows:
             if not any_status and self.tab != u"All" and r["status"] != self.tab:
                 continue
-            if reason in sr.REASON_TEXT.values() and \
-                    reason not in [sr.REASON_TEXT[x["code"]] for x in r["reasons"]]:
+            if not any_problem and self.problem and not any(x["code"] == self.problem for x in r["reasons"]):
                 continue
             if self.in_view is not None and not any(hg.id_int(i) in self.in_view for i in r["ids"]):
                 continue
@@ -389,15 +386,32 @@ class ReviewWindow(object):
     def fill(self):
         self.loading = True
         try:
-            shown = self._visible_rows(any_status=True)
-            for name, rb in self.tabs.items():
-                n = len(shown) if name == u"All" else sum(1 for r in shown if r["status"] == name)
-                rb.Content = u"{} ({})".format(name, n)
+            any_problem = self._visible_rows(any_problem=True)
+            cards = rg.card_counts(any_problem, sr.REASONS)
+            if self.problem and self.problem not in [c for c, _, _ in cards]:
+                self.problem = None
+            self._fill_cards(cards)
+            counts = rg.status_counts(self._visible_rows(any_status=True), sr.STATUSES)
+            combo = self.f("StatusCombo")
+            for it in combo.Items:
+                it.Content = u"{} ({})".format(it.Tag, counts.get(it.Tag, 0))
+            sel = combo.SelectedItem              # re-select: the closed box shows the new count
+            combo.SelectedIndex = -1
+            combo.SelectedItem = sel
             rows = self._visible_rows()
+            items = rg.build_items(rows)
+            self.opened &= set(i["key"] for i in items if i["kind"] == "group")
+            self.group_chks = []
             lst = self.f("Rows")
             lst.Items.Clear()
-            for r in rows:
-                lst.Items.Add(self._row_item(r))
+            for it in items:
+                if it["kind"] == "row":
+                    lst.Items.Add(self._row_item(it["row"]))
+                    continue
+                lst.Items.Add(self._group_item(it))
+                if it["key"] in self.opened:
+                    for r in it["rows"]:
+                        lst.Items.Add(self._row_item(r, True))
             keys = set(r["key"] for r in rows)
             self.all_chk.IsChecked = bool(keys) and keys <= self.ticked
             hint = self.f("EmptyHint")
@@ -411,100 +425,241 @@ class ReviewWindow(object):
         finally:
             self.loading = False
 
-    def _row_item(self, r):
+    def _fill_cards(self, cards):
+        panel = self.f("Cards")
+        panel.Children.Clear()
+        for code, label, n in cards:
+            back, fore = RE_COL[code]
+            card = Border()
+            card.Background = _brush(back)
+            card.CornerRadius = CornerRadius(10)
+            card.Padding = Thickness(14, 7, 14, 8)
+            card.BorderBrush = _brush(fore)
+            card.BorderThickness = Thickness(1.5 if code == self.problem else 0)
+            line = StackPanel()
+            line.Orientation = Orientation.Horizontal
+            num = _text(str(n), fore, 15)
+            num.FontWeight = FontWeights.SemiBold
+            line.Children.Add(num)
+            name = _text(label, fore, 13)
+            name.Margin = Thickness(8, 0, 0, 0)
+            line.Children.Add(name)
+            card.Child = line
+            b = Button()
+            b.Style = self.win.FindResource("Plain")
+            b.Content = card
+            b.Margin = Thickness(0, 0, 10, 8)
+            b.Opacity = 0.55 if self.problem and code != self.problem else 1.0
+            b.ToolTip = u"Show all of them again" if code == self.problem else u"Show only these"
+            b.Click += self._safe(self._pick_problem, code)
+            panel.Children.Add(b)
+
+    def _pick_problem(self, code):
+        self.problem = None if self.problem == code else code
+        self.fill()
+
+    # ---------------- rows ----------------
+    def _row_grid(self, indent=False):
         g = Grid()
         _columns(g)
-        g.Margin = Thickness(0, 4, 0, 4)
+        g.Margin = Thickness(22 if indent else 0, 4, 0, 4)
+        return g
 
-        def put(el, col):
-            Grid.SetColumn(el, col)
-            g.Children.Add(el)
+    def _put(self, g, el, col):
+        Grid.SetColumn(el, col)
+        g.Children.Add(el)
 
-        chk = CheckBox()
-        chk.Style = self.win.FindResource("Check")
-        chk.VerticalAlignment = VerticalAlignment.Center
-        chk.HorizontalAlignment = HorizontalAlignment.Left
-        chk.IsChecked = r["key"] in self.ticked
-        chk.Click += self._safe(self._tick_row, r, chk)
-        put(chk, 0)
-
-        who = StackPanel()
-        who.VerticalAlignment = VerticalAlignment.Center
-        for i in r["ids"]:
-            who.Children.Add(_text(str(hg.id_int(i)), u"#FFFFFF", 13.5))
-        who.Children.Add(_text(r["size"], u"#7F8BA7", 12))
-        if r.get("locked"):
-            who.Children.Add(_text(u"Locked", u"#F5A524", 11.5))
-        put(who, 1)
-
+    def _reasons_cell(self, reasons):
         why = StackPanel()
         why.VerticalAlignment = VerticalAlignment.Center
         why.Margin = Thickness(0, 0, 12, 0)
-        for x in r["reasons"]:
-            line = Grid()
-            for w in (GridLength(92), GridLength(1, GridUnitType.Star)):
-                c = ColumnDefinition()
-                c.Width = w
-                line.ColumnDefinitions.Add(c)
+        for x in reasons:
+            line = StackPanel()
+            line.Orientation = Orientation.Horizontal
             line.Margin = Thickness(0, 2, 0, 2)
             back, fore = RE_COL[x["code"]]
             badge = Border()
             badge.Background = _brush(back)
             badge.CornerRadius = CornerRadius(7)
             badge.Padding = Thickness(8, 2, 8, 3)
-            badge.HorizontalAlignment = HorizontalAlignment.Left
-            badge.VerticalAlignment = VerticalAlignment.Top
+            badge.Margin = Thickness(0, 0, 10, 0)
+            badge.VerticalAlignment = VerticalAlignment.Center
             badge.Child = _text(sr.REASON_TEXT[x["code"]], fore, 11.5)
             line.Children.Add(badge)
-            tb = _text(x["text"], u"#E6EAF4", 13, wrap=True)
-            Grid.SetColumn(tb, 1)
+            tb = _text(x["text"], u"#E6EAF4", 13)
+            tb.TextTrimming = TextTrimming.CharacterEllipsis
             line.Children.Add(tb)
             why.Children.Add(line)
-        put(why, 2)
+        why.ToolTip = u"\n".join(u"{}: {}".format(sr.REASON_TEXT[x["code"]], x["text"]) for x in reasons)
+        return why
 
-        rec = r.get("rec") or {}
-        note = StackPanel()
-        note.VerticalAlignment = VerticalAlignment.Center
-        btn = Button()
-        btn.Style = self.win.FindResource("Plain")
-        btn.HorizontalAlignment = HorizontalAlignment.Left
-        btn.Content = _text(rec.get("note") or u"+ Add note", u"#C8D0E2" if rec.get("note") else u"#7F8BA7",
-                            12.5, wrap=True)
-        btn.ToolTip = u"Write or change the note"
-        btn.Click += self._safe(self._edit_note, r)
-        note.Children.Add(btn)
-        if r["reopened"]:
-            note.Children.Add(_text(u"Approved before, new problem since", u"#F5A524", 11.5, wrap=True))
-        elif rec.get("user") and (rec.get("note") or r["status"] != sr.OPEN):
-            note.Children.Add(_text(u"{}, {}".format(rec["user"], _local_time(rec.get("time"))),
-                                    u"#7F8BA7", 11.5, wrap=True))
-        note.Margin = Thickness(0, 0, 10, 0)
-        put(note, 3)
+    def _action_chip(self, rows):
+        """The one action that fits: Re-adjust, Lock, otherwise Zoom (all rows share their problems)."""
+        act = rg.action_of(rows[0])
+        many = len(rows) > 1
+        if act == "readjust":
+            return self._chip(u"Re-adjust all" if many else u"Re-adjust", READJUST_TIP,
+                              self._readjust_rows, rows, 0)
+        if act == "lock":
+            return self._chip(u"Lock all" if many else u"Lock", UNLOCK_TIP, self._set_lock, rows, True)
+        return self._chip(u"Zoom", ZOOM_TIP, self._zoom_rows, rows)
 
-        if _can_readjust(r):
-            put(self._chip(u"Re-adjust", u"Put this support back on its pipe: place, size and rod length",
-                           self._readjust, r), 4)
-        if r["support"]:
-            lk = self._chip(u"Unlock" if r.get("locked") else u"Lock",
-                            LOCK_TIP if r.get("locked") else UNLOCK_TIP, self._lock, r)
-            if r.get("locked"):
-                lk.Foreground = _brush(u"#F5A524")
-            put(lk, 5)
-        put(self._chip(u"Zoom", u"Select it in Revit and zoom to it", self._zoom, r), 6)
-
+    def _status_combo(self, rows):
         st = ComboBox()
         st.Style = self.win.FindResource("Combo")
         st.VerticalAlignment = VerticalAlignment.Center
-        cmu._fill_combo(st, sr.STATUSES, r["status"])
-        st.Foreground = _brush(ST_COL[r["status"]])
-        st.SelectionChanged += self._safe(self._pick_status, r, st)
-        put(st, 7)
+        cmu._fill_combo(st, sr.STATUSES, rows[0]["status"])
+        st.Foreground = _brush(ST_COL[rows[0]["status"]])
+        st.SelectionChanged += self._safe(self._pick_status, rows, st)
+        return st
 
+    def _item(self, g, rows, back=None):
         item = ListBoxItem()
         item.Content = g
+        if back:
+            item.Background = _brush(back)
+        item.ContextMenu = self._menu(rows)
+        item.MouseDoubleClick += lambda s, a: self._double_click(rows, a)
         return item
 
-    def _chip(self, text, tip, fn, r):
+    def _row_item(self, r, indent=False):
+        g = self._row_grid(indent)
+        chk = CheckBox()
+        chk.Style = self.win.FindResource("Check")
+        chk.VerticalAlignment = VerticalAlignment.Center
+        chk.HorizontalAlignment = HorizontalAlignment.Left
+        chk.IsChecked = r["key"] in self.ticked
+        chk.Click += self._safe(self._tick_row, r, chk)
+        self._put(g, chk, 0)
+
+        who = StackPanel()
+        who.VerticalAlignment = VerticalAlignment.Center
+        ids = [str(hg.id_int(i)) for i in r["ids"]]
+        if len(ids) == 1:
+            who.Children.Add(_text(u"{}  \u00b7  {}".format(ids[0], r["size"]), u"#FFFFFF", 13))
+        else:
+            for i in ids:
+                who.Children.Add(_text(i, u"#FFFFFF", 13))
+            who.Children.Add(_text(r["size"], u"#7F8BA7", 12))
+        if r.get("locked"):
+            who.Children.Add(_text(u"Locked", u"#F5A524", 11.5))
+        self._put(g, who, 1)
+        self._put(g, self._reasons_cell(r["reasons"]), 2)
+        self._put(g, self._note_cell(r), 3)
+        self._put(g, self._action_chip([r]), 4)
+        self._put(g, self._status_combo([r]), 5)
+        return self._item(g, [r])
+
+    def _note_cell(self, r):
+        rec = r.get("rec") or {}
+        cell = StackPanel()
+        cell.Orientation = Orientation.Horizontal
+        cell.VerticalAlignment = VerticalAlignment.Center
+        btn = Button()
+        btn.Style = self.win.FindResource("Plain")
+        btn.Content = _text(u"\u270e", u"#C8D0E2" if rec.get("note") else u"#56607A", 15)
+        tip = rec.get("note") or u"Add a note"
+        if rec.get("user") and (rec.get("note") or r["status"] != sr.OPEN):
+            tip += u"\n{}, {}".format(rec["user"], _local_time(rec.get("time")))
+        btn.ToolTip = tip
+        btn.Click += self._safe(self._edit_note, r)
+        cell.Children.Add(btn)
+        if r["reopened"]:
+            dot = _text(u"\u25cf", u"#F5A524", 11)
+            dot.Margin = Thickness(5, 0, 0, 0)
+            dot.ToolTip = REOPENED
+            cell.Children.Add(dot)
+        return cell
+
+    def _group_item(self, it):
+        rows = it["rows"]
+        keys = set(r["key"] for r in rows)
+        g = self._row_grid()
+        chk = CheckBox()
+        chk.Style = self.win.FindResource("Check")
+        chk.VerticalAlignment = VerticalAlignment.Center
+        chk.HorizontalAlignment = HorizontalAlignment.Left
+        chk.IsChecked = keys <= self.ticked
+        chk.ToolTip = u"Tick all of them"
+        chk.Click += self._safe(self._tick_group, keys, chk)
+        self.group_chks.append((chk, keys))
+        self._put(g, chk, 0)
+
+        head = Button()
+        head.Style = self.win.FindResource("Plain")
+        head.HorizontalAlignment = HorizontalAlignment.Left
+        line = StackPanel()
+        line.Orientation = Orientation.Horizontal
+        arrow = _text(u"\u25be" if it["key"] in self.opened else u"\u25b8", u"#9AA6C1", 13)
+        arrow.Margin = Thickness(0, 0, 8, 0)
+        line.Children.Add(arrow)
+        line.Children.Add(_text(u"{} supports".format(len(rows)), u"#FFFFFF", 13))
+        head.Content = line
+        ids = [str(hg.id_int(r["ids"][0])) for r in rows]
+        head.ToolTip = u"Show / hide them\n" + u", ".join(ids[:30]) + (u" ..." if len(ids) > 30 else u"")
+        item = self._item(g, rows, GROUP_BACK)
+        head.Click += self._safe(self._toggle_group, it, item, arrow)
+        self._put(g, head, 1)
+        self._put(g, self._reasons_cell(rows[0]["reasons"]), 2)
+        self._put(g, self._action_chip(rows), 4)
+        self._put(g, self._status_combo(rows), 5)
+        return item
+
+    def _toggle_group(self, it, item, arrow):
+        lst = self.f("Rows")
+        at = lst.Items.IndexOf(item)
+        if it["key"] in self.opened:
+            self.opened.discard(it["key"])
+            for _ in it["rows"]:
+                lst.Items.RemoveAt(at + 1)
+            arrow.Text = u"\u25b8"
+        else:
+            self.opened.add(it["key"])
+            for n, r in enumerate(it["rows"]):
+                lst.Items.Insert(at + 1 + n, self._row_item(r, True))
+            arrow.Text = u"\u25be"
+
+    def _menu(self, rows):
+        m = ContextMenu()
+        one = len(rows) == 1
+        sup = [r for r in rows if r["support"]]
+
+        def add(text, fn, *args):
+            mi = MenuItem()
+            mi.Header = text
+            mi.Click += self._safe(fn, *args)
+            m.Items.Add(mi)
+            return mi
+        add(u"Zoom", self._zoom_rows, rows)
+        fit = [r for r in rows if rg.can_readjust(r)]
+        add(u"Re-adjust", self._readjust_rows, fit, 0).IsEnabled = bool(fit)
+        if sup:
+            locked = all(r.get("locked") for r in sup)
+            add(u"Unlock" if locked else u"Lock", self._set_lock, sup, not locked).ToolTip = \
+                LOCK_TIP if locked else UNLOCK_TIP
+        if one:
+            add(u"Edit note", self._edit_note, rows[0])
+        add(u"Select in Revit", self._select_rows, rows)
+        return m
+
+    def _double_click(self, rows, a):
+        """Double-click on a row = Zoom; not on its buttons, ticks or status."""
+        el = a.OriginalSource
+        while el is not None and not isinstance(el, ListBoxItem):
+            if isinstance(el, (ButtonBase, ComboBox)):
+                return
+            try:
+                el = VisualTreeHelper.GetParent(el)
+            except Exception:
+                break
+        a.Handled = True
+        if not self.loading:
+            try:
+                self._zoom_rows(rows)
+            except Exception as ex:
+                self.status(u"Something went wrong: {}".format(ex), True)
+
+    def _chip(self, text, tip, fn, *args):
         b = Button()
         b.Style = self.win.FindResource("Chip")
         b.Content = text
@@ -512,18 +667,30 @@ class ReviewWindow(object):
         b.Margin = Thickness(0)
         b.VerticalAlignment = VerticalAlignment.Center
         b.HorizontalAlignment = HorizontalAlignment.Left
-        b.Click += self._safe(fn, r)
+        b.Click += self._safe(fn, *args)
         return b
 
     # ---------------- filters and ticks ----------------
-    def _set_tab(self, name):
-        self.tab = name
+    def _set_tab(self):
+        self.tab = cmu._combo_val(self.f("StatusCombo")) or sr.OPEN
         self.fill()
+
+    def _sync_ticks(self):
+        for chk, keys in self.group_chks:
+            chk.IsChecked = keys <= self.ticked
+        keys = set(x["key"] for x in self._visible_rows())
+        self.all_chk.IsChecked = bool(keys) and keys <= self.ticked
 
     def _tick_row(self, r, chk):
         (self.ticked.add if chk.IsChecked else self.ticked.discard)(r["key"])
-        keys = set(x["key"] for x in self._visible_rows())
-        self.all_chk.IsChecked = bool(keys) and keys <= self.ticked
+        self._sync_ticks()
+
+    def _tick_group(self, keys, chk):
+        if chk.IsChecked:
+            self.ticked |= keys
+        else:
+            self.ticked -= keys
+        self.fill()
 
     def _tick_all(self):
         keys = set(r["key"] for r in self._visible_rows())
@@ -577,10 +744,14 @@ class ReviewWindow(object):
             self.fill()
         self._run(job)
 
-    def _pick_status(self, r, combo):
+    def _pick_status(self, rows, combo):
         value = cmu._combo_val(combo)
-        if value and value != r["status"]:
-            self._save([r], u"{}: {}.".format(self._name(r), value), status=value)
+        if not value or value == rows[0]["status"]:
+            return
+        if len(rows) == 1:
+            self._save(rows, u"{}: {}.".format(self._name(rows[0]), value), status=value)
+        else:
+            self._save(rows, u"{} item(s): {}.".format(len(rows), value), status=value)
 
     def _bulk(self):
         combo = self.f("BulkCombo")
@@ -602,7 +773,7 @@ class ReviewWindow(object):
             self._set_lock(rows, value == LOCK)
             return
         if value == READJUST:
-            fit = [r for r in rows if _can_readjust(r)]
+            fit = [r for r in rows if rg.can_readjust(r)]
             if not fit:
                 self.status(u"None of the ticked supports is off its pipe.", True)
                 return
@@ -659,15 +830,19 @@ class ReviewWindow(object):
     def _alive(self, rows):
         return [i for r in rows for i in r["ids"] if self.doc.GetElement(i) is not None]
 
-    def _zoom(self, r):
+    def _zoom_rows(self, rows):
+        """Select the rows' elements in Revit and zoom to them."""
         def job(uidoc):
-            ids = self._alive([r])
+            ids = self._alive(rows)
             if not ids:
                 self.status(u"It was deleted. Press Refresh to update the list.", True)
                 return
             hui.select_ids(uidoc, ids)
             uidoc.ShowElements(List[DB.ElementId](ids))
-            self.status(u"{} is selected in Revit.".format(self._name(r)))
+            if len(rows) == 1:
+                self.status(u"{} is selected in Revit.".format(self._name(rows[0])))
+            else:
+                self.status(u"{} support(s) selected in Revit.".format(len(rows)))
         self._run(job)
 
     def _select_ticked(self):
@@ -675,15 +850,14 @@ class ReviewWindow(object):
         if not rows:
             self.status(u"Tick the supports first.", True)
             return
+        self._select_rows(rows)
 
+    def _select_rows(self, rows):
         def job(uidoc):
             ids = self._alive(rows)
             hui.select_ids(uidoc, ids)
             self.status(u"{} element(s) selected in Revit.".format(len(set(hg.id_int(i) for i in ids))))
         self._run(job)
-
-    def _lock(self, r):
-        self._set_lock([r], not r.get("locked"))
 
     def _set_lock(self, rows, on):
         def job(uidoc):
@@ -724,9 +898,6 @@ class ReviewWindow(object):
             else:
                 self.status(done + (u" Synchronize so your colleagues see it." if self.doc.IsWorkshared else u""))
         self._run(job)
-
-    def _readjust(self, r):
-        self._readjust_rows([r], 0)
 
     def _readjust_rows(self, rows, skipped):
         """Re-adjust supports in one transaction (one Ctrl+Z), then check them again."""
