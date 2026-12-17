@@ -4,13 +4,18 @@
 Fast on purpose: geometry is read once per support (boxes only, no Regenerate, no transaction,
 no view); the structure above is looked up only for supports near their limit, with one finder
 for the whole zone. The rules are in rodcheck.py."""
+import json
 import time
 
+from System import Guid
 from pyrevit import DB
+from Autodesk.Revit.DB.ExtensibleStorage import (Schema, SchemaBuilder, Entity, AccessLevel,
+                                                 ExtensibleStorageFilter)
 
 import hangergen as hg
 import hangergen_ui as hui
 import rodcheck as rc
+import supportreview as sr
 
 _FIRE_WORDS = ("fire", "sprinkler")
 
@@ -163,3 +168,91 @@ def scan(doc, limits=None, tick=None):
     stats = {"checked": len(todo), "ok": ok, "norod_by_family": norod,
              "seconds": round(time.time() - t0, 2)}
     return rows, stats
+
+
+# ---------------------------------------------------------------
+# Status records in the model (own schema: never mixed with Review Supports)
+# ---------------------------------------------------------------
+_GUID = Guid("3e8c1f52-7a4d-4b96-9c21-d5f0a8e6b437")
+LIMITS_KEY = u"limits"
+
+
+def _schema():
+    sch = Schema.Lookup(_GUID)
+    if sch is not None:
+        return sch
+    sb = SchemaBuilder(_GUID)
+    sb.SetSchemaName("IronToolsRodCheck")
+    sb.SetVendorId("IRONTOOLS")
+    sb.SetReadAccessLevel(AccessLevel.Public)
+    sb.SetWriteAccessLevel(AccessLevel.Public)
+    sb.AddSimpleField("Data", str)
+    return sb.Finish()
+
+
+def _storages(doc):
+    if Schema.Lookup(_GUID) is None:
+        return []
+    sch = _schema()
+    out = []
+    for ds in DB.FilteredElementCollector(doc).OfClass(DB.ExtensibleStorage.DataStorage) \
+            .WherePasses(ExtensibleStorageFilter(_GUID)):
+        try:
+            rec = json.loads(ds.GetEntity(sch).Get[str]("Data"))
+            if isinstance(rec, dict) and rec.get("key"):
+                out.append((ds, rec))
+        except Exception:
+            pass
+    return out
+
+
+def load_records(doc):
+    """{key: newest record}"""
+    return sr.newest([rec for _, rec in _storages(doc)])
+
+
+def save_records(doc, records, name=u"Rod Check - status"):
+    """Write the records in one transaction (one Ctrl+Z). Raises when Revit refuses."""
+    if not records:
+        return
+    have = {}
+    for ds, rec in _storages(doc):
+        have.setdefault(rec["key"], []).append(ds)
+    t = DB.Transaction(doc, name)
+    t.Start()
+    try:
+        sch = _schema()
+        for rec in records:
+            mine = [ds for ds in have.get(rec["key"], []) if sr._editable(doc, ds)]
+            ds = mine[0] if mine else DB.ExtensibleStorage.DataStorage.Create(doc)
+            ent = Entity(sch)
+            ent.Set[str]("Data", json.dumps(rec))
+            ds.SetEntity(ent)
+            for extra in mine[1:]:
+                doc.Delete(extra.Id)
+        if t.Commit() != DB.TransactionStatus.Committed:
+            raise Exception(u"Revit did not accept the change")
+    except Exception:
+        if t.HasStarted() and not t.HasEnded():
+            t.RollBack()
+        raise
+
+
+def make_record(row, user, status):
+    return {"key": row["key"], "status": status, "clear": row.get("clear"), "user": user,
+            "time": sr.now_utc()}
+
+
+def limits_of(records):
+    out = dict(rc.LIMITS)
+    rec = records.get(LIMITS_KEY) or {}
+    for k in out:
+        try:
+            out[k] = float(rec[k])
+        except Exception:
+            pass
+    return out
+
+
+def limits_record(limits, user):
+    return dict(limits, key=LIMITS_KEY, user=user, time=sr.now_utc())

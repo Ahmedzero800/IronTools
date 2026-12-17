@@ -1,0 +1,9 @@
+title: Rod Check
+tooltip: >-
+  Pipe supports hung from the ceiling whose clear rod (from the slab or beam face down to the
+  clamp) is too short to be built: under 30 mm, or under 50 mm on fire protection pipes.
+  Lower the pipe or drop the rod, then Refresh; or Approve it. Saved in the model, so your team
+  sees it after a sync. The window stays open while you work.
+author: IronTools
+engine:
+  persistent: true
