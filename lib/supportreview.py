@@ -225,6 +225,7 @@ class Scanner(object):
         self.checked = set()        # UniqueIds checked for clashes (for 'Clash gone')
         self.unsure = set()         # ... of them without a sure answer
         self.locked = set()         # ... of them locked
+        self.saved = {}             # {UniqueId: {"ids", "size"}} flagged 'clashed' in the model
 
     def _placer(self, fam):
         if fam.Name not in self._placers:
@@ -443,6 +444,8 @@ class Scanner(object):
         self.checked.add(h.UniqueId)
         if st.get("lock"):
             self.locked.add(h.UniqueId)
+        if st.get("clashed"):
+            self.saved[h.UniqueId] = {"ids": [h.Id], "size": size}
         got = self.clash_reasons(h, st, checker, ignore, pipe)
         add(h, size, got)
         if st.get("review") == "added":
@@ -533,6 +536,7 @@ def set_lock(doc, hangers, on):
             continue
         flags = {"lock": True if on else None}
         if on:
+            flags["clashed"] = None                 # its 'Clash gone' is answered
             pipe, dist = hg.locate(doc, h)          # no owners: the place it is at now
             if pipe is None:
                 problems.append(u"{}: {}".format(hg.id_int(h.Id), dist))
@@ -561,6 +565,29 @@ def set_lock(doc, hangers, on):
             t.RollBack()
         raise
     return n, problems
+
+
+def save_clashed(doc, hangers):
+    """Put the 'clashed' flag on supports with a clash, so 'Clash gone' still shows after the
+    window is closed. Supports a colleague holds are left (the window still remembers them while
+    it is open). One transaction. Returns the number flagged."""
+    jobs = [h for h in hangers if hg.read_stamp(h) is not None and _editable(doc, h)]
+    if not jobs:
+        return 0
+    n = 0
+    t = DB.Transaction(doc, u"Review Supports - remember clashes")
+    t.Start()
+    try:
+        for h in jobs:
+            if hg.set_flags(h, clashed=True):
+                n += 1
+        if t.Commit() != DB.TransactionStatus.Committed:
+            raise Exception(u"Revit did not accept the change")
+    except Exception:
+        if t.HasStarted() and not t.HasEnded():
+            t.RollBack()
+        raise
+    return n
 
 
 # ---------------------------------------------------------------

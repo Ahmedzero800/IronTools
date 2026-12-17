@@ -88,6 +88,26 @@ class ClashGoneTest(unittest.TestCase):
         self.assertEqual(codes(rb), ["off"])
         self.assertEqual(mem, {})
 
+    def test_unsaved_lists_clashing_supports_not_saved_yet(self):
+        rows = [row("a", ["clash"]), row("b", ["mep"]), row("c", ["off"]), row("d", ["clash"], support=False)]
+        got = clashgone.unsaved(rows, saved={"b": {"ids": ["b"], "size": u"50 mm"}})
+        self.assertEqual([r["key"] for r in got], ["a"])
+
+    def test_saved_clash_survives_a_closed_window(self):
+        # the window was closed: its memory is empty, the model still has the flag
+        mem = {}
+        clashgone.recall(mem, {"a": {"ids": ["a"], "size": u"63 mm"}})
+        new = clashgone.mark([], mem, checked={"a"}, unsure=set(), locked=set(), alive=lambda k: True)
+        self.assertEqual([r["key"] for r in new], ["a"])
+        self.assertEqual(new[0]["size"], u"63 mm")
+        self.assertEqual(codes(new[0]), ["gone"])
+
+    def test_recall_keeps_what_the_window_knows(self):
+        mem = {"a": {"ids": ["a"], "size": u"50 mm"}}
+        clashgone.recall(mem, {"a": {"ids": ["a"], "size": u"-"}, "b": {"ids": ["b"], "size": u"-"}})
+        self.assertEqual(mem["a"]["size"], u"50 mm")
+        self.assertEqual(sorted(mem), ["a", "b"])
+
     def test_fingerprint_is_fixed(self):
         self.assertEqual(clashgone.reason()["fp"], u"gone:clash")
 

@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Review Supports: remember the supports that had a clash while the window is open, and show
-'Clash gone' with a Lock button when one of them was moved off its clash and is not locked yet.
+"""Review Supports: remember the supports that had a clash, and show 'Clash gone' with a Lock
+button when one of them was moved off its clash and is not locked yet. The window remembers them
+while it is open; the 'clashed' flag on the support (saved in the model) remembers them after it is
+closed, until Lock.
 Pure Python (no Revit): rows are the dicts of supportreview."""
 
 CODES = ("clash", "mep")
@@ -21,6 +23,20 @@ def remember(rows, memory):
     for r in rows:
         if r.get("support") and _clashing(r):
             memory[r["key"]] = {"ids": list(r["ids"]), "size": r["size"]}
+
+
+def unsaved(rows, saved):
+    """The support rows with a clash now whose support has no 'clashed' flag in the model yet
+    (saved: {key: ...} of the supports that have it)."""
+    return [r for r in rows if r.get("support") and _clashing(r) and r["key"] not in saved]
+
+
+def recall(memory, saved):
+    """Add the supports flagged 'clashed' in the model ({key: {"ids", "size"}}) to the memory of
+    the window; what the window already knows is kept."""
+    for key, m in saved.items():
+        if key not in memory:
+            memory[key] = {"ids": list(m["ids"]), "size": m["size"]}
 
 
 def mark(rows, memory, checked, unsure, locked, alive):

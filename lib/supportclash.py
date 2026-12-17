@@ -9,6 +9,7 @@ from pyrevit import DB
 from System.Collections.Generic import List
 
 import hangergen as hg
+import linkscope
 from boxgrid import BoxGrid, overlaps
 
 _B = DB.BuiltInCategory
@@ -93,25 +94,41 @@ class FastClash(object):
         self.unloaded = []
         self.targets = []           # (doc, host -> model transform or None, name, grid)
         self.failed = False
-        found = [(doc, None, u"this model")]
+        found = [(doc, None, u"this model", None)]
+        links = []                  # every link, for linkscope.blind
         for li in DB.FilteredElementCollector(doc).OfClass(DB.RevitLinkInstance):
             ld = li.GetLinkDocument()
-            if ld is None:
-                try:
-                    self.unloaded.append(li.Name)
-                except Exception:
-                    self.unloaded.append(u"a link")
+            if ld is not None:
+                found.append((ld, li.GetTotalTransform().Inverse, ld.Title, hg.id_int(li.GetTypeId())))
+                links.append({"name": ld.Title, "loaded": True})
                 continue
-            found.append((ld, li.GetTotalTransform().Inverse, ld.Title))
-        for d, inv, name in found:
+            try:
+                name = li.Name
+            except Exception:
+                name = u"a link"
+            nested, parent = False, None
+            try:
+                lt = doc.GetElement(li.GetTypeId())
+                nested = bool(lt.IsNestedLink)
+                if nested and lt.GetParentId() != DB.ElementId.InvalidElementId:
+                    parent = hg.id_int(lt.GetParentId())
+            except Exception:
+                pass
+            links.append({"name": name, "loaded": False, "nested": nested, "parent": parent})
+        near = set()                # link types with elements near the supports
+        for d, inv, name, tid in found:
             grid = BoxGrid(CELL)
             try:
                 for x0, y0, z0, x1, y1, z1, el in hg._read_zone(d, inv, flt, bbox):
                     grid.add((x0, y0, z0, x1, y1, z1), el)
             except Exception:
                 self.failed = True
+                near.add(tid)       # read failed: it may be near
             if grid.count:
                 self.targets.append((d, inv, name, grid))
+                near.add(tid)
+        # a nested link not loaded inside a loaded link far from the supports cannot hide a clash
+        self.unloaded = linkscope.blind(links, near, set(t for _, _, _, t in found if t is not None))
 
     def _label(self, d, el):
         t = d.GetElement(el.GetTypeId())

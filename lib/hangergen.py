@@ -1334,15 +1334,15 @@ def _cross_point(run, c, lead_dir, max_side=mm(3000), max_angle_deg=5.0):
     return min(max(along, 0.0), rl.Length), side
 
 
-FLAG_KEYS = ("path", "lock", "review")     # kept by stamp() when a support is moved / adjusted
+FLAG_KEYS = ("path", "lock", "review", "clashed")     # kept by stamp() when a support is moved / adjusted
 
 
 def stamp(hanger, pipe, dist, center_z=None, partners=None, path=None, embed_mm=0.0):
     """Remember on the support which pipe it belongs to and how far along it is
     (and, for a multi-run trapeze, the other runs it carries). The flags `path` (bus id),
-    `lock` (moved by hand, keep its place) and `review` (added / clash) of an older stamp are
-    kept; `path` overrides the bus id when given. `embed_mm`: how far it was put into the
-    structure (0 = not, a 1 mm gap was kept)."""
+    `lock` (moved by hand, keep its place), `review` (added / clash) and `clashed` (Review Supports
+    saw a clash, waits for Lock) of an older stamp are kept; `path` overrides the bus id when
+    given. `embed_mm`: how far it was put into the structure (0 = not, a 1 mm gap was kept)."""
     try:
         old = read_stamp(hanger) or {}
         sch = _schema()

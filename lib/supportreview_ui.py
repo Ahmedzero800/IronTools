@@ -367,6 +367,15 @@ class ReviewWindow(object):
                     r["rec"] = self.records[r["key"]] = rec
             except Exception:
                 notes.append(u"The 'Not placed' items could not be saved in the model.")
+        # remember the clashes in the model, so 'Clash gone' still shows after the window is closed
+        new_clash = [self.doc.GetElement(r["ids"][0]) for r in cg.unsaved(rows, scan.saved)]
+        new_clash = [h for h in new_clash if h is not None]
+        if new_clash:
+            try:
+                sr.save_clashed(self.doc, new_clash)
+            except Exception:
+                notes.append(u"The clashes could not be saved in the model: 'Clash gone' is kept "
+                             u"only while this window is open.")
         if self.in_view is not None:
             self._read_view(uidoc)
         self.status(u" ".join([self.summary] + notes), bool(notes))
@@ -374,8 +383,10 @@ class ReviewWindow(object):
 
     def _gone(self, rows, scan):
         """Remember the supports with a clash; put 'Clash gone' on those moved off it and not
-        locked yet (memory of this window only). Returns the rows it had to add."""
+        locked yet (memory of this window + the 'clashed' flag saved on the support). Returns the
+        rows it had to add."""
         cg.remember(rows, self.clashed)
+        cg.recall(self.clashed, scan.saved)
         return cg.mark(rows, self.clashed, scan.checked, scan.unsure, scan.locked,
                        lambda key: self.doc.GetElement(key) is not None)
 
