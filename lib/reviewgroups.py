@@ -19,10 +19,11 @@ def action_of(r):
 
 
 def group_key(r):
-    """Rows with the same key go in one group; None = never grouped (not a support, Long span)."""
+    """Rows with the same key (status, locked, problems) go in one group; None = never grouped
+    (not a support, Long span)."""
     if not r.get("support") or len(r["ids"]) != 1 or any(x["code"] == "span" for x in r["reasons"]):
         return None
-    return (r["status"], tuple(sorted((x["code"], x["text"]) for x in r["reasons"])))
+    return (r["status"], bool(r.get("locked")), tuple(sorted((x["code"], x["text"]) for x in r["reasons"])))
 
 
 def build_items(rows):

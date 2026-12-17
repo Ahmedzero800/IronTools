@@ -20,6 +20,7 @@ from System.Windows.Markup import XamlReader
 from System.Windows import TextTrimming, FontWeights
 from System.Windows.Media import VisualTreeHelper
 from System.Windows.Controls import (Grid, ColumnDefinition, TextBlock, CheckBox, Button, ListBoxItem, ComboBox,
+                                     ComboBoxItem,
                                      StackPanel, Orientation, Border, ContextMenu, MenuItem)
 from System.Windows.Controls.Primitives import ButtonBase
 from System.Collections.Generic import List
@@ -195,6 +196,7 @@ class ReviewWindow(object):
         self.problem = None             # problem code of the card picked, None = all
         self.opened = set()             # group keys shown open in the list
         self.group_chks = []            # (checkbox, row keys) of the group rows in the list
+        self.row_chks = {}              # row key: its checkbox in the list
         self.pending = set()            # row keys with a Revit job waiting to run
         self.in_view = None            # int ids visible in the active view, when that filter is on
         self.closed = self.busy = self.stop = self.loading = False
@@ -415,8 +417,8 @@ class ReviewWindow(object):
             combo.SelectedItem = sel
             rows = self._visible_rows()
             items = rg.build_items(rows)
-            self.opened &= set(i["key"] for i in items if i["kind"] == "group")
             self.group_chks = []
+            self.row_chks = {}
             lst = self.f("Rows")
             lst.Items.Clear()
             for it in items:
@@ -533,7 +535,7 @@ class ReviewWindow(object):
         item.Content = g
         if back:
             g.Background = _brush(back)
-        item.ContextMenu = self._menu(rows)
+        item.ContextMenuOpening += lambda s, a: self._open_menu(item, rows, a)
         item.MouseDoubleClick += lambda s, a: self._double_click(rows, a)
         return item
 
@@ -545,6 +547,7 @@ class ReviewWindow(object):
         chk.HorizontalAlignment = HorizontalAlignment.Left
         chk.IsChecked = r["key"] in self.ticked
         chk.Click += self._safe(self._tick_row, r, chk)
+        self.row_chks[r["key"]] = chk
         self._put(g, chk, 0)
 
         who = StackPanel()
@@ -605,6 +608,8 @@ class ReviewWindow(object):
         head.HorizontalAlignment = HorizontalAlignment.Left
         line = StackPanel()
         line.Orientation = Orientation.Horizontal
+        line.Width = COLS[1] - 6                # whole cell clicks (the Plain template centres content)
+        line.Background = _brush(u"#00000000")
         arrow = _text(u"\u25be" if it["key"] in self.opened else u"\u25b8", u"#9AA6C1", 13)
         arrow.Margin = Thickness(0, 0, 8, 0)
         line.Children.Add(arrow)
@@ -634,14 +639,27 @@ class ReviewWindow(object):
                 lst.Items.Insert(at + 1 + n, self._row_item(r, True))
             arrow.Text = u"\u25be"
 
+    def _open_menu(self, item, rows, a):
+        """Build the right-click menu only when it opens (not ~5 items for every row up front)."""
+        if self.loading:
+            return
+        m = self._menu(rows)
+        m.PlacementTarget = item
+        m.IsOpen = True
+        a.Handled = True
+
     def _menu(self, rows):
         m = ContextMenu()
+        m.Background = _brush(u"#141C2E")
+        m.Foreground = _brush(u"#E6EAF4")
+        m.BorderBrush = _brush(u"#1F2A44")
         one = len(rows) == 1
         sup = [r for r in rows if r["support"]]
 
         def add(text, fn, *args):
             mi = MenuItem()
             mi.Header = text
+            mi.Foreground = _brush(u"#E6EAF4")
             mi.Click += self._safe(fn, *args)
             m.Items.Add(mi)
             return mi
@@ -661,12 +679,14 @@ class ReviewWindow(object):
         """Double-click on a row = Zoom; not on its buttons, ticks or status."""
         el = a.OriginalSource
         while el is not None and not isinstance(el, ListBoxItem):
-            if isinstance(el, (ButtonBase, ComboBox)):
+            if isinstance(el, (ButtonBase, ComboBox, ComboBoxItem)):
                 return
             try:
                 el = VisualTreeHelper.GetParent(el)
             except Exception:
-                break
+                el = None
+        if el is None:          # a popup (status list) or menu over the row: not a row double-click
+            return
         a.Handled = True
         if not self.loading:
             try:
@@ -691,6 +711,9 @@ class ReviewWindow(object):
         self.fill()
 
     def _sync_ticks(self):
+        """Put every checkbox in the list in step with self.ticked (no refill: scroll stays)."""
+        for key, chk in self.row_chks.items():
+            chk.IsChecked = key in self.ticked
         for chk, keys in self.group_chks:
             chk.IsChecked = keys <= self.ticked
         keys = set(x["key"] for x in self._visible_rows())
@@ -705,7 +728,7 @@ class ReviewWindow(object):
             self.ticked |= keys
         else:
             self.ticked -= keys
-        self.fill()
+        self._sync_ticks()
 
     def _tick_all(self):
         keys = set(r["key"] for r in self._visible_rows())
@@ -713,7 +736,7 @@ class ReviewWindow(object):
             self.ticked |= keys
         else:
             self.ticked -= keys
-        self.fill()
+        self._sync_ticks()
 
     def _ticked_rows(self):
         """Ticked rows of the list as it is now: a filtered out row is never changed unseen."""

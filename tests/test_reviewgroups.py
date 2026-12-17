@@ -73,6 +73,13 @@ class GroupTest(unittest.TestCase):
         self.assertEqual([r["key"] for r in items[0]["rows"]], [1, 3])
         self.assertEqual(items[1]["row"]["key"], 2)
 
+    def test_locked_splits_group(self):
+        rows = [row(1, [("off", u"A")]), row(2, [("off", u"A")], locked=True),
+                row(3, [("off", u"A")], locked=True)]
+        items = rg.build_items(rows)
+        self.assertEqual(kinds(items), ["row", "group"])
+        self.assertEqual([r["key"] for r in items[1]["rows"]], [2, 3])
+
     def test_group_key_is_stable(self):
         rows = [row(1, [("off", u"A")]), row(2, [("off", u"A")])]
         self.assertEqual(rg.build_items(rows)[0]["key"], rg.group_key(rows[0]))
