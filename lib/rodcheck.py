@@ -8,6 +8,7 @@ FIRE = ("FireProtectWet", "FireProtectDry", "FireProtectPreaction", "FireProtect
 LIMITS = {"general": 30.0, "fire": 50.0}       # shortest clear rod that can be built, mm
 THIN_MM = 30.0          # a rod is no wider than this in plan
 TOP_TOL_MM = 2.0        # ... and reaches the top of the support within this
+ANCHOR_MM = 5.0         # a part this close to the structure face, above the rod start, is the anchor
 TOUCH_MM = 1.0          # a thin part touching a rod (nut, washer) is part of the rod
 FACE_MARGIN_MM = 45.0   # a support this much over its limit (no-embed guess) needs no ray
 REOPEN_MM = 5.0         # an approved short rod opens again when it changes more than this
@@ -26,9 +27,12 @@ def _touch(a, c, e):
             a[2] <= c[5] + e and c[2] <= a[5] + e)
 
 
-def split_rod(boxes, thin, tol):
+def split_rod(boxes, thin, tol, center_z=None, anchor_z=None):
     """(rod indexes, indexes of the rods reaching the top, body top Z or None).
-    None body top: no rod, or nothing but rod (the clear length cannot be read)."""
+    None body top: no rod, or nothing but rod (the clear length cannot be read).
+    center_z: pipe centre; a part around it is the clamp, never rod (small clamps are narrow).
+    anchor_z: structure face guess; a part above where the rod starts that reaches the face
+    (ceiling plate, beam clamp) is the anchor, not the body."""
     if not boxes:
         return [], [], None
     top = max(x[5] for x in boxes)
@@ -40,13 +44,19 @@ def split_rod(boxes, thin, tol):
     while grew:
         grew = False
         for i in narrow:
-            if i not in rods and any(_touch(boxes[i], boxes[j], e) for j in rods):
+            x = boxes[i]
+            if i in rods or (center_z is not None and x[2] <= center_z <= x[5]):
+                continue
+            if any(_touch(x, boxes[j], e) for j in rods):
                 rods.add(i)
                 grew = True
-    body = [x[5] for i, x in enumerate(boxes) if i not in rods]
-    if not rods or not body:
-        return sorted(rods), tops, None
-    return sorted(rods), tops, max(body)
+    if not rods:
+        return [], tops, None
+    start = min(boxes[i][2] for i in rods)
+    near = ANCHOR_MM / MM_PER_FT
+    body = [x[5] for i, x in enumerate(boxes) if i not in rods and not (
+        anchor_z is not None and x[2] >= start and x[5] >= anchor_z - near)]
+    return sorted(rods), tops, (max(body) if body else None)
 
 
 def clear_mm(face_z, body_top):

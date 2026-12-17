@@ -56,6 +56,18 @@ def _span(box, dirv):
     return min(vals), max(vals)
 
 
+def _cut_box(box, dirv, cut):
+    """The box of the part with point . dirv < cut, for a direction along an axis (else the box)."""
+    x0, y0, z0, x1, y1, z1 = box
+    if abs(dirv.Z) > 0.9999999:
+        return (x0, y0, z0, x1, y1, min(z1, cut)) if dirv.Z > 0 else (x0, y0, max(z0, -cut), x1, y1, z1)
+    if abs(dirv.X) > 0.9999999:
+        return (x0, y0, z0, min(x1, cut), y1, z1) if dirv.X > 0 else (max(x0, -cut), y0, z0, x1, y1, z1)
+    if abs(dirv.Y) > 0.9999999:
+        return (x0, y0, z0, x1, min(y1, cut), z1) if dirv.Y > 0 else (x0, max(y0, -cut), z0, x1, y1, z1)
+    return box
+
+
 def _clip(solid, dirv, cut):
     """The part of `solid` with point . dirv < cut (None when it cannot be made or is empty)."""
     try:
@@ -147,7 +159,7 @@ class FastClash(object):
                 sure = False
                 continue
             # structure test of this part: whole, left out (all of it in the anchor end) or clipped
-            st_solid, st_key = s, si
+            st_solid, st_key, st_box = s, si, sbox
             if cut is not None:
                 lo, hi = _span(sbox, tip[0])
                 if lo >= cut:
@@ -155,17 +167,18 @@ class FastClash(object):
                 elif hi > cut:
                     st_key = (si, "cut")
                     st_solid = _CLIP     # made only when a structure element is near
+                    st_box = _cut_box(sbox, tip[0], cut)
             rod = split_z is not None and sbox[2] > split_z
             for ti, el, is_struct in cands:
                 key = (ti, hg.id_int(el.Id))
                 if key in done and (is_struct or not rod or mep.get(key, (None, True))[1]):
                     continue        # already found (a rod hit still beats a body hit)
                 d, inv, name, grid = self.targets[ti]
-                use, key_s = (st_solid, st_key) if is_struct else (s, si)
+                use, key_s, ubox = (st_solid, st_key, st_box) if is_struct else (s, si, sbox)
                 if use is None:
                     continue
                 eb = el.get_BoundingBox(None)
-                if eb is None or not overlaps(_move(sbox, inv), _box_of(eb)):
+                if eb is None or not overlaps(_move(ubox, inv), _box_of(eb)):
                     continue
                 try:
                     if use is _CLIP:

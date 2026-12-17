@@ -312,7 +312,9 @@ class RodWindow(object):
         lim = rs.limits_of(self.records)
         self.summary = u"{} ceiling pipe support(s) checked in {:.1f} s. Limits: {:g} mm, fire {:g} mm.".format(
             stats["checked"], stats["seconds"], lim["general"], lim["fire"])
-        self.status(self.summary)
+        if stats.get("failed"):
+            self.summary += u" {} support(s) could not be read.".format(stats["failed"])
+        self.status(self.summary, bool(stats.get("failed")))
         self.fill()
 
     # ---------------- the list ----------------

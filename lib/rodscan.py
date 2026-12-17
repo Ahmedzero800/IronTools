@@ -33,7 +33,7 @@ def _boxes(inst):
             bb = s.GetBoundingBox()
             tf = bb.Transform
             lo, hi = bb.Min, bb.Max
-            if tf.BasisX.X > 0.9999999 and tf.BasisZ.Z > 0.9999999:     # a move only (usual)
+            if tf.BasisX.X > 0.9999999 and tf.BasisY.Y > 0.9999999 and tf.BasisZ.Z > 0.9999999:     # a move only (usual)
                 o = tf.Origin
                 ox, oy, oz = o.X, o.Y, o.Z
                 out.append((lo.X + ox, lo.Y + oy, lo.Z + oz, hi.X + ox, hi.Y + oy, hi.Z + oz))
@@ -119,11 +119,11 @@ def scan(doc, limits=None, tick=None):
             todo.append((h, st))
     finder = [None]
     thin, tol = hg.mm(rc.THIN_MM), hg.mm(rc.TOP_TOL_MM)
-    rows, ok, norod = [], 0, {}
+    rows, norod = [], {}
     levels = {}
-    for i, (h, st) in enumerate(todo):
-        if i % 25 == 0:
-            tick(i, len(todo), u"Checking rods... {} of {}".format(i, len(todo)))
+    failed = [0]
+
+    def one(h, st):
         fam = h.Symbol.Family.Name
         pipes = [doc.GetElement(u) for u in [st.get("pipe")] + list(st.get("group") or []) if u]
         pipes = [p for p in pipes if p is not None]
@@ -136,15 +136,19 @@ def scan(doc, limits=None, tick=None):
                 "system": _system_name(pipes[0]) if pipes else u"",
                 "size": hg.size_text(pipes[0]) if pipes else u""}
         boxes = _boxes(h)
-        rods, tops, body_top = rc.split_rod(boxes, thin, tol)
-        if body_top is None:
+        if not boxes:
             norod[fam] = norod.get(fam, 0) + 1
             rows.append(rc.make_row(h.UniqueId, None, limit, info))
-            continue
+            return
         top = max(b[5] for b in boxes)
         embed_mm = st.get("embed") or 0
         # where the tool put the structure face: embed_mm under the top, or 1 mm over it
         face = top - hg.mm(embed_mm) if embed_mm else top + hg.TOP_CLEARANCE
+        rods, tops, body_top = rc.split_rod(boxes, thin, tol, st.get("z"), face)
+        if body_top is None:
+            norod[fam] = norod.get(fam, 0) + 1
+            rows.append(rc.make_row(h.UniqueId, None, limit, info))
+            return
         clear = rc.clear_mm(face, body_top)
         if rc.needs_face(clear, limit):
             if finder[0] is None:
@@ -162,10 +166,20 @@ def scan(doc, limits=None, tick=None):
                 clear = best
         row = rc.make_row(h.UniqueId, clear, limit, info)
         if row["code"] == "ok":
-            ok += 1
+            counts[0] += 1
         else:
             rows.append(row)
-    stats = {"checked": len(todo), "ok": ok, "norod_by_family": norod,
+
+    counts = [0]
+    for i, (h, st) in enumerate(todo):
+        if i % 25 == 0:
+            tick(i, len(todo), u"Checking rods... {} of {}".format(i, len(todo)))
+        try:
+            one(h, st)
+        except Exception:
+            failed[0] += 1      # one bad support never stops the check
+    ok = counts[0]
+    stats = {"checked": len(todo), "ok": ok, "failed": failed[0], "norod_by_family": norod,
              "seconds": round(time.time() - t0, 2)}
     return rows, stats
 

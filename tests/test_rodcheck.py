@@ -58,6 +58,26 @@ class SplitTest(unittest.TestCase):
         self.assertEqual(sorted(rods), [0, 2])
         self.assertAlmostEqual(body_top * FT, 150)
 
+    def test_small_clamp_around_pipe_is_body(self):
+        # DN15 clevis: clamp 26 mm wide touches the rod; pipe centre at 60
+        boxes = [b(-5, -5, 120, 5, 5, 400), b(-13, -13, 40, 13, 13, 125)]
+        rods, tops, body_top = rc.split_rod(boxes, THIN, TOL, center_z=60 / FT)
+        self.assertEqual(rods, [0])
+        self.assertAlmostEqual(body_top * FT, 125)
+
+    def test_top_plate_is_not_body(self):
+        # rod through a ceiling plate at the slab face (660), embedded to 700
+        boxes = [b(-5, -5, 150, 5, 5, 700), b(-50, -50, 650, 50, 50, 660), CLEVIS[1]]
+        rods, tops, body_top = rc.split_rod(boxes, THIN, TOL, anchor_z=660 / FT)
+        self.assertAlmostEqual(body_top * FT, 150)
+
+    def test_trapeze_channel_stays_body_with_anchor(self):
+        boxes = [b(-100, -4, 50, -92, 4, 900), b(92, -4, 50, 100, 4, 900),
+                 b(-120, -20, 100, 120, 20, 140)]
+        rods, tops, body_top = rc.split_rod(boxes, THIN, TOL, center_z=200 / FT,
+                                            anchor_z=860 / FT)
+        self.assertAlmostEqual(body_top * FT, 140)
+
     def test_all_rod_no_body(self):
         rods, tops, body_top = rc.split_rod([CLEVIS[0]], THIN, TOL)
         self.assertIsNone(body_top)
