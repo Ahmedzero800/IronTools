@@ -22,6 +22,8 @@ from System.Collections.Generic import List
 from Autodesk.Revit import DB
 from Autodesk.Revit.DB.ExtensibleStorage import (Schema, SchemaBuilder, Entity, AccessLevel)
 
+import embed
+
 MM_PER_FT = 304.8
 
 
@@ -79,7 +81,8 @@ def asec_profile(family, path=u""):
     """Ready profile for the ASEC round clevis (origin on the level, clamp across family Y)."""
     return {"family": family, "path": path, "type": u"", "origin": "level",
             "p_size": u"Diameter", "size_is": "diameter", "p_center": u"CenterElevation",
-            "p_top": u"AnchorElevation", "p_ins": u"", "rotate": 90, "top_extra_mm": 0.0}
+            "p_top": u"AnchorElevation", "p_ins": u"", "rotate": 90,
+            "top_extra_mm": embed.DEFAULT_MM}
 
 
 def guess_profile(family, path, params):
@@ -104,7 +107,8 @@ def guess_profile(family, path, params):
     return {"family": family, "path": path, "type": u"",
             "origin": "level" if center else "bottom",
             "p_size": size, "size_is": "radius" if "radius" in size.lower() else "diameter",
-            "p_center": center, "p_top": top, "p_ins": ins, "rotate": 0, "top_extra_mm": 0.0}
+            "p_center": center, "p_top": top, "p_ins": ins, "rotate": 0,
+            "top_extra_mm": embed.DEFAULT_MM}
 
 
 # ------------------------------------------------------------------
@@ -175,6 +179,11 @@ def load_profiles():
         save_profiles(data)
     if not isinstance(data.get("reach_cache"), dict):
         data["reach_cache"] = {}
+    if embed.migrate(data):         # once: saved profiles go 40 mm into the structure
+        try:
+            save_profiles(data)
+        except Exception:
+            pass
     mine = set(p.get("family") for p in data.get("profiles", []))
     data["profiles"] = list(data.get("profiles", [])) + \
         [p for p in builtin_profiles() if p["family"] not in mine]
@@ -1328,11 +1337,12 @@ def _cross_point(run, c, lead_dir, max_side=mm(3000), max_angle_deg=5.0):
 FLAG_KEYS = ("path", "lock", "review")     # kept by stamp() when a support is moved / adjusted
 
 
-def stamp(hanger, pipe, dist, center_z=None, partners=None, path=None):
+def stamp(hanger, pipe, dist, center_z=None, partners=None, path=None, embed_mm=0.0):
     """Remember on the support which pipe it belongs to and how far along it is
     (and, for a multi-run trapeze, the other runs it carries). The flags `path` (bus id),
     `lock` (moved by hand, keep its place) and `review` (added / clash) of an older stamp are
-    kept; `path` overrides the bus id when given."""
+    kept; `path` overrides the bus id when given. `embed_mm`: how far it was put into the
+    structure (0 = not, a 1 mm gap was kept)."""
     try:
         old = read_stamp(hanger) or {}
         sch = _schema()
@@ -1347,6 +1357,8 @@ def stamp(hanger, pipe, dist, center_z=None, partners=None, path=None):
             data["group"] = [r.UniqueId for r, _ in partners]
         if center_z is not None:
             data["z"] = round(center_z, 6)
+        if embed_mm:
+            data["embed"] = round(embed_mm, 1)
         for key in FLAG_KEYS:
             if key in old:
                 data[key] = old[key]
@@ -1713,6 +1725,10 @@ class Placer(object):
             v = self.pf.get("top_extra_mm", 0)
         return mm(v or 0)
 
+    def _embed_mm(self):
+        """How far this profile puts a support into the structure (0 without a rod parameter)."""
+        return to_mm(self._reach_extra()) if self._reach_param() else 0.0
+
     def _reach_cache_key(self, inst, size_key):
         fam_name = self.pf.get("family") or inst.Symbol.Family.Name
         sym_name = DB.Element.Name.GetValue(inst.Symbol) or u""
@@ -1961,7 +1977,7 @@ class Placer(object):
                 u_png = os.path.join(_user_previews_dir(), fam_name + u".png")
                 if not os.path.isfile(b_png) and not os.path.isfile(u_png):
                     render_instance_preview_png(inst, u_png, 256)
-        s["final_reach"] = s["reach"] - over - TOP_CLEARANCE
+        s["final_reach"] = s["reach"] - over - embed.gap(self._reach_extra(), TOP_CLEARANCE)
         if not _set_len(inst, name, s["final_reach"]):
             self.bad_params.add(name)
 
@@ -2002,7 +2018,8 @@ class Placer(object):
         except Exception:
             pass
         self._apply(inst, s)
-        stamp(inst, pipe, dist, pipe_center_z(pipe, dist), partners, path=path)
+        stamp(inst, pipe, dist, pipe_center_z(pipe, dist), partners, path=path,
+              embed_mm=self._embed_mm())
         return inst
 
     def adjust(self, inst, pipe, dist, partners=None):
@@ -2030,7 +2047,7 @@ class Placer(object):
         exact = not self.symmetric()
         turned = self._turn_to(inst, s, exact)
         self._apply(inst, s)
-        stamp(inst, pipe, dist, pipe_center_z(pipe, dist), partners)
+        stamp(inst, pipe, dist, pipe_center_z(pipe, dist), partners, embed_mm=self._embed_mm())
         # compare with what was written: Revit may still read back old values until it regenerates
         want = dict((n, v) for n, v in s["values"] if n and n not in self.bad_params)
         want[u""] = s["offset"]

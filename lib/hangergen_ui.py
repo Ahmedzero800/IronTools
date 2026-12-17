@@ -54,7 +54,7 @@ def edit_profile(profile, params):
         u"Support family settings", subtitle=profile["family"], groups=groups,
         fields=[{"key": "top_extra_mm", "label": u"Extra rod length", "unit": u"mm",
                  "value": u"%g" % float(profile.get("top_extra_mm", 0) or 0),
-                 "hint": u"Added above the slab / beam, e.g. an anchor"}],
+                 "hint": u"Goes into the slab / beam / wall (anchor). Default 40 mm"}],
         note=u"Heights are measured from the family origin. Only length instance parameters "
              u"without a formula are listed.",
         icon=u"settings", ok_text=u"Save", width=760, columns=2, max_height=720)
