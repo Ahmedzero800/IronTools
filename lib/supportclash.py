@@ -46,11 +46,33 @@ def _shrink(box):
     return (box[0] + EPS, box[1] + EPS, box[2] + EPS, box[3] - EPS, box[4] - EPS, box[5] - EPS)
 
 
+_CLIP = object()             # marker: clip this solid at the anchor end when it is needed
+
+
+def _span(box, dirv):
+    """(min, max) of point . dirv over the corners of a box."""
+    vals = [x * dirv.X + y * dirv.Y + z * dirv.Z for x in (box[0], box[3])
+            for y in (box[1], box[4]) for z in (box[2], box[5])]
+    return min(vals), max(vals)
+
+
+def _clip(solid, dirv, cut):
+    """The part of `solid` with point . dirv < cut (None when it cannot be made or is empty)."""
+    try:
+        plane = DB.Plane.CreateByNormalAndOrigin(dirv.Negate(), dirv.Multiply(cut))
+        part = DB.BooleanOperationsUtils.CutWithHalfSpace(solid, plane)
+        return part if part is not None and part.Volume > 1e-9 else None
+    except Exception:
+        return None
+
+
 class FastClash(object):
     """check(inst, ignore_ids, split_z) -> (structure hits, MEP hits, sure).
     structure hits: ['<model>: <category> <type>'] (as hangergen.ClashChecker).
     MEP hits: ['Rod touches <category> <type> (<model>)' or 'Body touches ...'].
-    A hit part whose bottom is above `split_z` (the pipe centre) is the rod."""
+    A hit part whose bottom is above `split_z` (the pipe centre) is the rod.
+    tip = (direction, depth): the support goes `depth` into the structure at its far end along
+    `direction` on purpose (anchor): that end is left out of the structure test only."""
 
     def __init__(self, doc, bbox=None):
         self.doc = doc
@@ -83,7 +105,7 @@ class FastClash(object):
         t = d.GetElement(el.GetTypeId())
         return u"{} {}".format(el.Category.Name, DB.Element.Name.GetValue(t) if t else u"").strip()
 
-    def check(self, inst, ignore_ids=(), split_z=None):
+    def check(self, inst, ignore_ids=(), split_z=None, tip=None):
         sure = not self.unloaded and not self.failed
         parts = list(hg.with_parts(inst))
         ignore = set(int(i) for i in ignore_ids) | set(hg.id_int(e.Id) for e in parts)
@@ -108,26 +130,53 @@ class FastClash(object):
         struct, mep = set(), {}
         done = set()
         moved = {}                  # (solid index, target) -> solid in that model
-        for si, s in enumerate(solids):
+        sboxes = []
+        for s in solids:
             try:
                 sb = s.GetBoundingBox()
-                sbox = _shrink(_box_of(sb, sb.Transform))
+                sboxes.append(_shrink(_box_of(sb, sb.Transform)))
             except Exception:
+                sboxes.append(None)
+        cut = None
+        if tip is not None and any(b is not None for b in sboxes):
+            dirv, depth = tip
+            cut = max(_span(b, dirv)[1] for b in sboxes if b is not None) - depth
+        for si, s in enumerate(solids):
+            sbox = sboxes[si]
+            if sbox is None:
                 sure = False
                 continue
+            # structure test of this part: whole, left out (all of it in the anchor end) or clipped
+            st_solid, st_key = s, si
+            if cut is not None:
+                lo, hi = _span(sbox, tip[0])
+                if lo >= cut:
+                    st_solid = None
+                elif hi > cut:
+                    st_key = (si, "cut")
+                    st_solid = _CLIP     # made only when a structure element is near
             rod = split_z is not None and sbox[2] > split_z
             for ti, el, is_struct in cands:
                 key = (ti, hg.id_int(el.Id))
                 if key in done and (is_struct or not rod or mep.get(key, (None, True))[1]):
                     continue        # already found (a rod hit still beats a body hit)
                 d, inv, name, grid = self.targets[ti]
+                use, key_s = (st_solid, st_key) if is_struct else (s, si)
+                if use is None:
+                    continue
                 eb = el.get_BoundingBox(None)
                 if eb is None or not overlaps(_move(sbox, inv), _box_of(eb)):
                     continue
                 try:
-                    if (si, ti) not in moved:
-                        moved[(si, ti)] = s if inv is None else DB.SolidUtils.CreateTransformed(s, inv)
-                    if not DB.ElementIntersectsSolidFilter(moved[(si, ti)]).PassesFilter(d, el.Id):
+                    if use is _CLIP:
+                        use = st_solid = _clip(s, tip[0], cut)
+                        if use is None:     # could not clip: test it whole
+                            sure = False
+                            use = st_solid = s
+                            key_s = st_key = si
+                    if (key_s, ti) not in moved:
+                        moved[(key_s, ti)] = use if inv is None else DB.SolidUtils.CreateTransformed(use, inv)
+                    if not DB.ElementIntersectsSolidFilter(moved[(key_s, ti)]).PassesFilter(d, el.Id):
                         continue
                 except Exception:
                     sure = False
