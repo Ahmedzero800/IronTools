@@ -58,6 +58,7 @@ Re-adjust and Replace Support can also work on the supports **inside the active 
 | Problem | Meaning |
 |---|---|
 | Clash | Touches the structure or a wall |
+| Hits MEP | Its body or rod touches a pipe, duct, cable tray, conduit, fitting, accessory, equipment, air terminal or light (in this model or a loaded link; its own run and sprinklers are not checked) |
 | Not placed | The tools could not place or update it |
 | Added | Added or moved by Fix Spacing, waits for your approval |
 | Long span | Pipes: two neighbour supports further apart than the limit for the pipe size |

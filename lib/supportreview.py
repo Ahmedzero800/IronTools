@@ -3,7 +3,9 @@
 (scan), and the status people gave each item (saved in the model, so the team sees it).
 
 Problems (one row per support, or per pair of supports for a long span)
-  clash  : touches the structure or a wall (Fix Spacing clashes with MEP too), checked live
+  clash  : touches the structure or a wall, checked live
+  mep    : its body or rod touches a pipe, duct, tray, conduit, fitting, accessory, equipment,
+           air terminal or light (not sprinklers; not its own run), checked live
   failed : a support that could not be placed / updated (from the silent log of the tools)
   added  : added by Fix Spacing, waits for approval
   span   : two neighbour supports further apart than the limit for the pipe size
@@ -21,10 +23,11 @@ from Autodesk.Revit.DB.ExtensibleStorage import (Schema, SchemaBuilder, Entity, 
 import hangergen as hg
 import hangergen_ui as hui
 import supportruns
+import supportclash
 
 OPEN, APPROVED, POSTPONED = u"Open", u"Approved", u"Postponed"
 STATUSES = [OPEN, POSTPONED, APPROVED]
-REASONS = [("clash", u"Clash"), ("failed", u"Not placed"), ("added", u"Added"),
+REASONS = [("clash", u"Clash"), ("mep", u"Hits MEP"), ("failed", u"Not placed"), ("added", u"Added"),
            ("span", u"Long span"), ("off", u"Off its pipe")]
 REASON_TEXT = dict(REASONS)
 
@@ -177,6 +180,31 @@ def _reason(code, text, fp=None):
     return {"code": code, "text": text, "fp": u"{}:{}".format(code, text if fp is None else fp)}
 
 
+def _pipe_z(pipe, h):
+    """Height of the pipe centre at the support (parts above it are the rod), or None."""
+    if pipe is None:
+        return None
+    try:
+        return hg.pipe_line(pipe).Project(h.Location.Point).XYZPoint.Z
+    except Exception:
+        return None
+
+
+def _joined(el):
+    """Int ids of the elements connected to `el` (its fittings, accessories, next pipes)."""
+    out = set()
+    try:
+        cm = el.ConnectorManager if hasattr(el, "ConnectorManager") else el.MEPModel.ConnectorManager
+        for c in cm.Connectors:
+            for r in c.AllRefs:
+                o = r.Owner
+                if o is not None and o.Category is not None:
+                    out.add(hg.id_int(o.Id))
+    except Exception:
+        pass
+    return out
+
+
 def _wanted_names(pf):
     return [n for n in (pf.get("p_size"), pf.get("p_width"), pf.get("p_height")) if n]
 
@@ -193,6 +221,7 @@ class Scanner(object):
         self.not_checked = 0        # supports whose clash check gave no sure answer
         self.no_run = 0             # supports whose run could not be followed (no span check)
         self.count = 0
+        self._all_supports = set()  # int ids of every tool support: never a clash of another
 
     def _placer(self, fam):
         if fam.Name not in self._placers:
@@ -241,36 +270,41 @@ class Scanner(object):
         return out
 
     # ---------------- clash ----------------
-    def clash_reasons(self, h, st, checker, mep_checker=None):
-        hits, sure = [], False
+    def clash_reasons(self, h, st, checker, ignore=(), pipe=None):
+        """Structure ('clash') and MEP ('mep') reasons of a support, from a FastClash."""
+        hits, mep, sure = [], [], False
         try:
-            hits, sure = checker.check(h)
+            hits, mep, sure = checker.check(h, ignore, _pipe_z(pipe, h))
         except Exception:
             pass
-        flagged = st.get("review") == "clash"
-        if flagged and mep_checker is None:
-            sure = False            # its clash may be with MEP, which was not checked
-        elif flagged:
-            try:
-                more, sure2 = mep_checker.check(h)
-                hits, sure = sorted(set(hits) | set(more)), sure and sure2
-            except Exception:
-                sure = False
         if not sure:
             self.not_checked += 1
+        out = []
         if hits:
             # "model: Category Type" -> "Category Type (model)", one per line
             lines = [u"{1} ({0})".format(*x.split(u": ", 1)) if u": " in x else x for x in hits]
-            return [_reason("clash", u"Touches " + u"\n".join(lines), u"; ".join(hits))]
-        if flagged and not sure:
-            return [_reason("clash", u"Clash found by Fix Spacing (not re-checked)")]
-        return []
+            out.append(_reason("clash", u"Touches " + u"\n".join(lines), u"; ".join(hits)))
+        if mep:
+            out.append(_reason("mep", u"\n".join(mep), u"; ".join(mep)))
+        if not out and st.get("review") == "clash" and not sure:
+            out.append(_reason("clash", u"Clash found by Fix Spacing (not re-checked)"))
+        return out
 
-    def _mep_checker(self, els, pipes):
-        """Clash check with MEP too, for supports Fix Spacing left clashing: the pipes of their
-        own run never count."""
-        ignore = set(hg.id_int(p.Id) for p in pipes)
-        return hg.ClashChecker(self.doc, hg.compute_work_bbox(els), mep=True, ignore_ids=ignore)
+    def _ignore(self, h, st, pipes):
+        """Never a clash of this support: every tool support, its pipe(s), the pipes of its run
+        and the fittings / accessories joined to them, its trapeze partners."""
+        out = set(self._all_supports)
+        pipes = [p for p in pipes if p is not None]
+        for uid in st.get("group") or []:
+            el = self.doc.GetElement(uid)
+            if el is not None:
+                pipes.append(el)
+        for p in pipes:
+            n = hg.id_int(p.Id)
+            if n not in out:
+                out.add(n)
+                out |= _joined(p)
+        return out
 
     # ---------------- long spans ----------------
     def span_rows(self, runs, located, by_id, limits):
@@ -355,29 +389,20 @@ class Scanner(object):
         pipe_located = dict((hg.id_int(h.Id), located[hg.id_int(h.Id)]) for h, _ in pipe_sups)
         spans = self.span_rows(runs, pipe_located, by_id, limits_of(records))
 
-        # 3) clashes, and what Fix Spacing left to review
-        mep = {}
+        # 3) clashes with the structure and MEP, and what Fix Spacing left to review
+        self._all_supports = set(by_id)
         bus_pipes = dict((bus, pipes) for pipes, bus in runs if bus)
-        for h, st in stamps:
-            if st.get("review") == "clash":
-                mep.setdefault(st.get("path"), []).append(h)
-        for bus, els in list(mep.items()):
-            pipes = list(bus_pipes.get(bus, [])) + [
-                p for p, _ in (located[hg.id_int(h.Id)] for h in els) if p is not None]
-            for h in els:
-                for uid in (hg.read_stamp(h) or {}).get("group") or []:
-                    el = doc.GetElement(uid)
-                    if el is not None:
-                        pipes.append(el)
-            mep[bus] = self._mep_checker(els, pipes)
         if stamps:
-            checker = hg.ClashChecker(doc, hg.compute_work_bbox([h for h, _ in stamps]))
+            self.tick(len(stamps), total, u"Reading the models around the supports...")
+            checker = supportclash.FastClash(doc, hg.compute_work_bbox([h for h, _ in stamps]))
             self.unloaded = sorted(set(checker.unloaded))
             for i, (h, st) in enumerate(stamps):
                 if i % 5 == 0:
                     self.tick(len(stamps) + i, total,
                               u"Checking clashes... {} of {}".format(i, len(stamps)))
-                self._live(h, st, located[hg.id_int(h.Id)][0], checker, mep.get(st.get("path")), add)
+                pipe = located[hg.id_int(h.Id)][0]
+                ignore = self._ignore(h, st, list(bus_pipes.get(st.get("path"), [])) + [pipe])
+                self._live(h, st, pipe, checker, ignore, add)
 
         # 4) what the tools could not place: the log of this PC + what colleagues shared
         for uid, texts in self._failed(records).items():
@@ -392,9 +417,9 @@ class Scanner(object):
         self.tick(total, total, u"")
         return list(rows.values()) + spans
 
-    def _live(self, h, st, pipe, checker, mep_checker, add):
+    def _live(self, h, st, pipe, checker, ignore, add):
         size = hg.size_text(pipe) + u" mm" if pipe is not None else u"-"
-        got = self.clash_reasons(h, st, checker, mep_checker)
+        got = self.clash_reasons(h, st, checker, ignore, pipe)
         add(h, size, got)
         if st.get("review") == "added":
             add(h, size, [_reason("added", u"Added or moved by Fix Spacing", u"fix")])
@@ -425,7 +450,8 @@ class Scanner(object):
         hangers = [h for h in hangers if h is not None and h.IsValidObject]
         if not hangers:
             return out
-        checker = hg.ClashChecker(self.doc, hg.compute_work_bbox(hangers))
+        checker = supportclash.FastClash(self.doc, hg.compute_work_bbox(hangers))
+        self._all_supports = set(hg.id_int(x.Id) for x in hg.all_hangers(self.doc))
         for h in hangers:
             st = hg.read_stamp(h) or {}
             pipe, dist = hg.locate(self.doc, h)
@@ -434,7 +460,9 @@ class Scanner(object):
                 got.extend(self.fit_reasons(h, st, pipe, dist))
             except Exception:
                 pass
-            self._live(h, st, pipe, checker, None, lambda el, size, rs: got.extend(rs))
+            # no run here: its pipe and what is joined to it stand for the run
+            self._live(h, st, pipe, checker, self._ignore(h, st, [pipe]),
+                       lambda el, size, rs: got.extend(rs))
         return out
 
 

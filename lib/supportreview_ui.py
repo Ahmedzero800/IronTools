@@ -30,7 +30,8 @@ import supportreview as sr
 TITLE = u"Review Supports"
 _brush = tmu._brush
 ST_COL = {sr.OPEN: u"#FF8FA0", sr.POSTPONED: u"#F5A524", sr.APPROVED: u"#4ADE80"}
-RE_COL = {"clash": (u"#33F04461", u"#FF9AA8"), "failed": (u"#33F04461", u"#FF9AA8"),
+RE_COL = {"clash": (u"#33F04461", u"#FF9AA8"), "mep": (u"#3314B8A6", u"#5EEAD4"),
+          "failed": (u"#33F04461", u"#FF9AA8"),
           "added": (u"#338B6CFA", u"#C9B8FF"), "span": (u"#33F5A524", u"#FFC966"),
           "off": (u"#333B82F6", u"#9CC2FF")}
 COLS = [34, 100, None, 220, 104, 92, 78, 136]       # px; None = the rest
