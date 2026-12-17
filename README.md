@@ -65,6 +65,7 @@ Re-adjust and Replace Support can also work on the supports **inside the active 
 
 - Give each one a status (**Open / Postponed / Approved**) and a note. They are saved in the model, so the team sees them after a sync. An approved support opens again when it gets a new problem.
 - **Lock**: moved a support off a clash by hand? Click **Lock** on its row (or tick several and choose *Lock ticked*). It stays at that place: Re-adjust and Fix Spacing never take it back into the clash, while its height, size and rod still follow the pipe if the pipe moves up or down. **Unlock** frees it again (it does not jump back to the old spot). One Ctrl+Z.
+- **Re-adjust ticked**: a pipe moved and many supports are now *Off its pipe*? Tick them and choose *Re-adjust ticked*: they all go back on their pipes at once (place, size and rod), one Ctrl+Z for all. Ticked rows with another problem are skipped. In a workshared model, if a colleague is editing one of them Revit may refuse the whole change: nothing moves, the message says why; untick it or sync and try again.
 - **Zoom** to a support, or tick several to select them in Revit or change their status together. Filter by problem, by text or by the active view.
 - **Span limits** start at 3660 mm up to DN 32 and 4570 mm above it (NFPA 13, steel pipe). Change them in the window to suit your project and local code; they are saved in the model.
 

@@ -36,10 +36,17 @@ RE_COL = {"clash": (u"#33F04461", u"#FF9AA8"), "failed": (u"#33F04461", u"#FF9AA
 COLS = [34, 100, None, 220, 104, 92, 78, 136]       # px; None = the rest
 HEADS = [u"", u"Support", u"Problem", u"Note", u"", u"", u"", u"Status"]
 LOCK, UNLOCK = u"Lock ticked", u"Unlock ticked"
+READJUST = u"Re-adjust ticked"
 LOCK_TIP = (u"Locked where it is: Re-adjust and Fix Spacing keep it at this place along the pipe "
             u"(its height, size and rod still follow the pipe). Click to unlock.")
 UNLOCK_TIP = (u"Lock it where it is now, after you moved it off a clash: Re-adjust and Fix Spacing "
               u"will not take it back (its height, size and rod still follow the pipe).")
+
+
+def _can_readjust(r):
+    """A support off a pipe it still finds: the rows that show the Re-adjust button."""
+    return bool(r["support"]) and any(
+        x["code"] == "off" and not x["text"].startswith(u"No pipe") for x in r["reasons"])
 
 _MAIN = u"""
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -93,7 +100,7 @@ _MAIN = u"""
             <Button x:Name="SelBtn" Style="{StaticResource Chip}" Content="Select in Revit"
                     ToolTip="Select the ticked supports in Revit"/>
             <ComboBox x:Name="BulkCombo" Style="{StaticResource Combo}" Width="170"
-                      ToolTip="Give every ticked support the same status, or lock / unlock them"/>
+                      ToolTip="Give every ticked support the same status, re-adjust them, or lock / unlock them"/>
           </StackPanel>
         </Grid>
       </Border>
@@ -191,7 +198,7 @@ class ReviewWindow(object):
         f("DocName").Text = doc.Title
 
         cmu._fill_combo(f("ReasonCombo"), [u"All problems"] + [t for _, t in sr.REASONS])
-        cmu._fill_combo(f("BulkCombo"), [u"Set ticked to..."] + sr.STATUSES + [LOCK, UNLOCK])
+        cmu._fill_combo(f("BulkCombo"), [u"Set ticked to..."] + sr.STATUSES + [READJUST, LOCK, UNLOCK])
         _columns(f("HeadRow"))
         self.all_chk = CheckBox()
         self.all_chk.Style = self.win.FindResource("Check")
@@ -462,7 +469,7 @@ class ReviewWindow(object):
         note.Margin = Thickness(0, 0, 10, 0)
         put(note, 3)
 
-        if r["support"] and any(x["code"] == "off" and not x["text"].startswith(u"No pipe") for x in r["reasons"]):
+        if _can_readjust(r):
             put(self._chip(u"Re-adjust", u"Put this support back on its pipe: place, size and rod length",
                            self._readjust, r), 4)
         if r["support"]:
@@ -566,7 +573,7 @@ class ReviewWindow(object):
     def _bulk(self):
         combo = self.f("BulkCombo")
         value = cmu._combo_val(combo)
-        if value not in sr.STATUSES + [LOCK, UNLOCK]:
+        if value not in sr.STATUSES + [READJUST, LOCK, UNLOCK]:
             return
         self.loading = True
         combo.SelectedIndex = 0
@@ -581,6 +588,13 @@ class ReviewWindow(object):
                 self.status(u"None of the ticked items is a support.", True)
                 return
             self._set_lock(rows, value == LOCK)
+            return
+        if value == READJUST:
+            fit = [r for r in rows if _can_readjust(r)]
+            if not fit:
+                self.status(u"None of the ticked supports is off its pipe.", True)
+                return
+            self._readjust_rows(fit, len(rows) - len(fit))
             return
         self._save(rows, u"{} item(s): {}.".format(len(rows), value), status=value)
 
@@ -695,21 +709,45 @@ class ReviewWindow(object):
         self._run(job)
 
     def _readjust(self, r):
+        self._readjust_rows([r], 0)
+
+    def _readjust_rows(self, rows, skipped):
+        """Re-adjust supports in one transaction (one Ctrl+Z), then check them again."""
         def job(uidoc):
-            h = self.doc.GetElement(r["ids"][0])
-            if h is None:
+            hangers, live = [], []
+            for r in rows:
+                h = self.doc.GetElement(r["ids"][0])
+                if h is not None:
+                    hangers.append(h)
+                    live.append(r)
+            if not hangers:
                 self.status(u"It was deleted. Press Refresh to update the list.", True)
                 return
-            n, problems = sr.readjust(self.doc, [h])
-            live = sr.Scanner(self.doc).recheck([h]).get(h.UniqueId, [])
-            r["reasons"] = live + [x for x in r["reasons"] if x["code"] == "failed"]
-            if r["reasons"]:
-                r["status"], r["reopened"] = sr.status_of(r["rec"], r["reasons"])
-            else:
-                self.rows.remove(r)
+            try:
+                n, problems = sr.readjust(self.doc, hangers)
+            except Exception as ex:
+                self.status(u"Not re-adjusted, nothing changed. {}".format(ex), True)
+                return
+            found = sr.Scanner(self.doc).recheck(hangers)
+            for h, r in zip(hangers, live):
+                r["reasons"] = found.get(h.UniqueId, []) + [x for x in r["reasons"] if x["code"] == "failed"]
+                if r["reasons"]:
+                    r["status"], r["reopened"] = sr.status_of(r["rec"], r["reasons"])
+                else:
+                    self.rows.remove(r)
+                    self.ticked.discard(r["key"])
             self.fill()
+            if len(live) == 1 and not skipped:
+                if problems:
+                    self.status(u"Not re-adjusted. {}".format(u"; ".join(problems)), True)
+                else:
+                    self.status(u"{} is back on its pipe. Ctrl+Z undoes it.".format(self._name(live[0])))
+                return
+            done = u"{} support(s) re-adjusted. Ctrl+Z undoes them all.".format(n)
+            if skipped:
+                done += u" {} ticked item(s) skipped: not off their pipe.".format(skipped)
             if problems:
-                self.status(u"Not re-adjusted. {}".format(u"; ".join(problems)), True)
+                self.status(done + u" Not changed: " + u"; ".join(problems), True)
             else:
-                self.status(u"{} is back on its pipe. Ctrl+Z undoes it.".format(self._name(r)))
+                self.status(done + (u" Synchronize so your colleagues see it." if self.doc.IsWorkshared else u""))
         self._run(job)
