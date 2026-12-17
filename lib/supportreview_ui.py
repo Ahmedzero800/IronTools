@@ -195,6 +195,7 @@ class ReviewWindow(object):
         self.problem = None             # problem code of the card picked, None = all
         self.opened = set()             # group keys shown open in the list
         self.group_chks = []            # (checkbox, row keys) of the group rows in the list
+        self.pending = set()            # row keys with a Revit job waiting to run
         self.in_view = None            # int ids visible in the active view, when that filter is on
         self.closed = self.busy = self.stop = self.loading = False
         self.summary = u""
@@ -276,25 +277,39 @@ class ReviewWindow(object):
         self.f("BarTrack").Visibility = Visibility.Visible if on else Visibility.Hidden
         self.f("BarFill").Width = 0
 
-    def _run(self, fn):
-        """Run fn(uidoc) inside Revit, when this model is the active one."""
+    def _run(self, fn, rows=None):
+        """Run fn(uidoc) inside Revit, when this model is the active one. rows: the rows the job
+        changes; a second click on them before the first job ran is ignored (no double run)."""
         if self.busy:
             self.status(u"The check is still running. Wait for it or press Stop.", True)
             self.fill()
             return
+        keys = set(r["key"] for r in rows or [])
+        if keys & self.pending:
+            self.status(u"Still working on it...")
+            return
+        self.pending |= keys
 
         def job(uiapp):
-            if self.closed:
-                return
-            uidoc = uiapp.ActiveUIDocument
-            if not self.doc.IsValidObject:
-                self.status(u"The model was closed. Close this window and open it again.", True)
-            elif uidoc is None or not uidoc.Document.Equals(self.doc):
-                self.status(u"Switch back to '{}' in Revit first.".format(self.doc.Title), True)
-                self.fill()
-            else:
-                fn(uidoc)
+            try:
+                if self.closed:
+                    return
+                uidoc = uiapp.ActiveUIDocument
+                if not self.doc.IsValidObject:
+                    self.status(u"The model was closed. Close this window and open it again.", True)
+                elif uidoc is None or not uidoc.Document.Equals(self.doc):
+                    self.status(u"Switch back to '{}' in Revit first.".format(self.doc.Title), True)
+                    self.fill()
+                else:
+                    fn(uidoc)
+            finally:
+                self.pending -= keys
         self.bridge.run(job)
+
+    def _listed(self, rows):
+        """The rows still in the list (a Refresh or an earlier job may have dropped them)."""
+        now = set(id(x) for x in self.rows)
+        return [r for r in rows if id(r) in now]
 
     # ---------------- the check ----------------
     def refresh(self):
@@ -517,7 +532,7 @@ class ReviewWindow(object):
         item = ListBoxItem()
         item.Content = g
         if back:
-            item.Background = _brush(back)
+            g.Background = _brush(back)
         item.ContextMenu = self._menu(rows)
         item.MouseDoubleClick += lambda s, a: self._double_click(rows, a)
         return item
@@ -862,7 +877,7 @@ class ReviewWindow(object):
     def _set_lock(self, rows, on):
         def job(uidoc):
             hangers, live = [], []
-            for r in rows:
+            for r in self._listed(rows):
                 h = self.doc.GetElement(r["ids"][0])
                 if h is not None:
                     hangers.append(h)
@@ -897,13 +912,13 @@ class ReviewWindow(object):
                 self.status((done + u" " if n else u"") + u"Not changed: " + u"; ".join(problems), True)
             else:
                 self.status(done + (u" Synchronize so your colleagues see it." if self.doc.IsWorkshared else u""))
-        self._run(job)
+        self._run(job, rows)
 
     def _readjust_rows(self, rows, skipped):
         """Re-adjust supports in one transaction (one Ctrl+Z), then check them again."""
         def job(uidoc):
             hangers, live = [], []
-            for r in rows:
+            for r in self._listed(rows):
                 h = self.doc.GetElement(r["ids"][0])
                 if h is not None:
                     hangers.append(h)
@@ -944,4 +959,4 @@ class ReviewWindow(object):
                 self.status(done + u" Not changed: " + u"; ".join(problems), True)
             else:
                 self.status(done + (u" Synchronize so your colleagues see it." if self.doc.IsWorkshared else u""))
-        self._run(job)
+        self._run(job, rows)
