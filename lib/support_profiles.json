@@ -17,6 +17,21 @@
       "type": "Hanger Clevis"
     },
     {
+      "family": "TB_Hanger_Round_Clevis",
+      "kind": "pipe",
+      "label": "Round clevis",
+      "mount": "ceiling",
+      "origin": "center",
+      "p_center": "",
+      "p_ins": "",
+      "p_size": "Diameter",
+      "p_top": "AnchorElevation",
+      "rotate": 90,
+      "size_is": "diameter",
+      "top_extra_mm": 40.0,
+      "type": ""
+    },
+    {
       "family": "SUP_PIPE_CLG-H_Clamp",
       "label": "Clamp",
       "mount": "ceiling",
