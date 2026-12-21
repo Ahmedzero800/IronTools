@@ -24,6 +24,7 @@ import hangergen as hg
 import hangergen_ui as hui
 import supportruns
 import supportclash
+import reviewmarks as rm
 
 OPEN, APPROVED, POSTPONED = u"Open", u"Approved", u"Postponed"
 STATUSES = [OPEN, POSTPONED, APPROVED]
@@ -144,16 +145,18 @@ def make_record(row, user, status=None, note=None):
     return {"key": row["key"], "status": status or row["status"],
             "note": old.get("note", u"") if note is None else note,
             "user": user, "time": now_utc(), "fps": [r["fp"] for r in row["reasons"]],
+            "marks": rm.marks_of(row["reasons"]),
             "failed": [r["text"] for r in row["reasons"] if r["code"] == "failed"]}
 
 
 def status_of(rec, reasons):
-    """(status, reopened). An approved row opens again when it gets a problem it did not have
-    when it was approved; a problem that went away changes nothing."""
+    """(status, reopened). An approved row opens again only on a real new problem: a new clash,
+    a new kind of 'off', or a move of more than 50 mm (see reviewmarks.py)."""
     status = (rec or {}).get("status")
     if status not in STATUSES:
         return OPEN, False
-    if status == APPROVED and not set(r["fp"] for r in reasons) <= set(rec.get("fps") or []):
+    if status == APPROVED and rm.reopens(rec["marks"] if "marks" in rec else rm.legacy_marks(rec.get("fps")),
+                                         reasons):
         return OPEN, True
     return status, False
 
@@ -176,8 +179,11 @@ def limits_record(limits, user):
 # ---------------------------------------------------------------
 # Scan (read only)
 # ---------------------------------------------------------------
-def _reason(code, text, fp=None):
-    return {"code": code, "text": text, "fp": u"{}:{}".format(code, text if fp is None else fp)}
+def _reason(code, text, fp=None, marks=None):
+    out = {"code": code, "text": text, "fp": u"{}:{}".format(code, text if fp is None else fp)}
+    if marks is not None:
+        out["marks"] = marks        # see reviewmarks.py: what an approval is compared with
+    return out
 
 
 def _pipe_z(pipe, h):
@@ -241,7 +247,7 @@ class Scanner(object):
     # ---------------- off its pipe ----------------
     def fit_reasons(self, h, st, pipe, dist):
         if pipe is None:
-            return [_reason("off", u"No pipe: {}".format(dist))]
+            return [_reason("off", u"No pipe: {}".format(dist), marks={u"off:nopipe": None})]
         placer = self._placer(h.Symbol.Family)
         if placer is None or placer.mount not in ("ceiling", "floor"):
             return []               # wall / riser supports need the wall: left to Re-adjust
@@ -256,7 +262,8 @@ class Scanner(object):
         pt, o = h.Location.Point, s["origin"]
         away = DB.XYZ(o.X - pt.X, o.Y - pt.Y, 0).GetLength()
         if away > FIT_TOL:
-            out.append(_reason("off", u"{:.0f} mm off its pipe".format(hg.to_mm(away))))
+            out.append(_reason("off", u"{:.0f} mm off its pipe".format(hg.to_mm(away)),
+                               marks={u"off:away": round(hg.to_mm(away))}))
         have, want = placer._read(h), dict((n, v) for n, v in s["values"] if n)
         want[u""] = s["offset"]
         for name in (u"", placer.pf.get("p_center")):
@@ -265,11 +272,13 @@ class Scanner(object):
             dz = want[name] - have[name]
             if abs(dz) > FIT_TOL:
                 out.append(_reason("off", u"Its pipe is {:.0f} mm {} now".format(
-                    abs(hg.to_mm(dz)), u"higher" if dz > 0 else u"lower")))
+                    abs(hg.to_mm(dz)), u"higher" if dz > 0 else u"lower"),
+                    marks={u"off:height": round(hg.to_mm(dz))}))
                 break
         for name in _wanted_names(placer.pf):
             if have.get(name) is not None and abs(want[name] - have[name]) > SIZE_TOL:
-                out.append(_reason("off", u"Wrong size: the pipe is {} mm now".format(hg.size_text(pipe))))
+                out.append(_reason("off", u"Wrong size: the pipe is {} mm now".format(hg.size_text(pipe)),
+                                   marks={u"off:size:" + hg.size_text(pipe): None}))
                 break
         return out
 
@@ -288,11 +297,12 @@ class Scanner(object):
         if hits:
             # "model: Category Type" -> "Category Type (model)", one per line
             lines = [u"{1} ({0})".format(*x.split(u": ", 1)) if u": " in x else x for x in hits]
-            out.append(_reason("clash", u"Touches " + u"\n".join(lines), u"; ".join(hits)))
+            out.append(_reason("clash", u"Touches " + u"\n".join(lines), u"; ".join(hits),
+                               rm.clash_marks(hits)))
         if mep:
-            out.append(_reason("mep", u"\n".join(mep), u"; ".join(mep)))
+            out.append(_reason("mep", u"\n".join(mep), u"; ".join(mep), rm.mep_marks(mep)))
         if not out and st.get("review") == "clash" and not sure:
-            out.append(_reason("clash", u"Clash found by Fix Spacing (not re-checked)"))
+            out.append(_reason("clash", rm.FIX_UNCHECKED, marks={u"clash:fix": None}))
         return out
 
     def _tip(self, h, st):
@@ -367,7 +377,8 @@ class Scanner(object):
                         if b - a > 3 * limit else
                         u"{:.2f} m between two supports, limit {:g} m").format(
                             span, round(hg.to_mm(limit) / 1000.0, 2)),
-                        u"{:.1f}/{:.2f}".format(span, hg.to_mm(limit) / 1000.0))]}
+                        u"{:.1f}/{:.2f}".format(span, hg.to_mm(limit) / 1000.0),
+                        {u"span": round(span * 1000.0)})]}
         return list(rows.values())
 
     # ---------------- everything ----------------
