@@ -130,3 +130,17 @@ try:
         ComponentManager.ItemInitialized += _on_item_initialized
 except Exception as err:
     print("IronTools startup: could not add Modify tab panel: {}".format(err))
+
+
+# Self-update: fetch GitHub in the background on every Revit start / pyRevit reload,
+# bring the folder up to date and reload once (see lib/selfupdate.py).
+try:
+    import os as _os
+    import sys as _sys
+    _lib = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "lib")
+    if _lib not in _sys.path:
+        _sys.path.append(_lib)
+    import selfupdate
+    selfupdate.start(__revit__)  # noqa: F821  (pyRevit gives startup scripts __revit__)
+except Exception as err:
+    print("IronTools startup: self-update not started: {}".format(err))

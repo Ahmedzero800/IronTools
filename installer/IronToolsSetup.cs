@@ -9,6 +9,7 @@
 //             (never deleted), then `pyrevit extend ui IronTools <repo> --branch=main --dest=...`
 //             clones the extension. If anything fails, the backup is moved back.
 //   Update  : `pyrevit extensions update IronTools` (works while Revit is open; reload pyRevit after).
+//             If old files block it ("conflicts prevent checkout"), the folder is backed up and cloned fresh.
 //   Remove  : Revit must be closed. The IronTools folder is moved to the backup folder.
 //
 // C# 5 only (no string interpolation) so it builds with the compiler included in Windows.
@@ -345,7 +346,17 @@ namespace IronToolsSetup
             string before = d.Commit;
             string output;
             int code = Run(d.CliPath, "extensions update " + ExtName, out output, 10 * 60 * 1000);
-            if (code != 0) throw new SetupException("pyRevit could not update IronTools (code " + code + ").\n" + Short(output));
+            string backup = null;
+            if (code != 0)
+            {
+                // Usually "N conflicts prevent checkout": files left in the folder by an older
+                // version (or edited here) have the same names as new files on GitHub, and
+                // pyRevit's git refuses to overwrite them. Keep the old folder as a backup and
+                // download a fresh copy instead.
+                if (output.IndexOf("conflict", StringComparison.OrdinalIgnoreCase) < 0)
+                    throw new SetupException("pyRevit could not update IronTools (code " + code + ").\n" + Short(output));
+                backup = FreshCopy(d);
+            }
             step(1, StepState.Done);
 
             step(2, StepState.Running);
@@ -354,9 +365,41 @@ namespace IronToolsSetup
             step(2, StepState.Done);
 
             string tail = RevitRunning() ? " Revit is open: click pyRevit > Reload to load the new version." : "";
+            if (backup != null)
+                return "IronTools was updated to version " + after + ". Old files were in the way, so a fresh copy "
+                     + "was downloaded; your previous folder was saved in:\n" + backup + tail;
             if (before != null && before == after)
                 return "IronTools is already up to date (version " + after + ")." + tail;
             return "IronTools was updated" + (after != null ? " to version " + after : "") + "." + tail;
+        }
+
+        // Move the installed folder to the backups and clone GitHub again. Puts it back on failure.
+        static string FreshCopy(Detection d)
+        {
+            Directory.CreateDirectory(BackupRoot);
+            string backup = Path.Combine(BackupRoot, "IronTools.extension-" + Stamp());
+            try { Directory.Move(ExtPath, backup); }
+            catch (IOException)
+            {
+                throw new SetupException("Some IronTools files are in the way of the update and the folder is in use.\n"
+                                         + "Close Revit, then click Update again.");
+            }
+            try
+            {
+                string output;
+                int code = Run(d.CliPath, "extend ui " + ExtName + " " + RepoUrl + " --branch=main \"--dest=" + ExtRoot + "\"",
+                               out output, 10 * 60 * 1000);
+                if (code != 0) throw new SetupException("pyRevit could not download IronTools (code " + code + ").\n" + Short(output));
+                Verify();
+            }
+            catch (Exception)
+            {
+                if (Directory.Exists(ExtPath))
+                    Directory.Move(ExtPath, Path.Combine(BackupRoot, "failed-update-" + Stamp()));
+                Directory.Move(backup, ExtPath);
+                throw;
+            }
+            return backup;
         }
 
         public static string Remove(Action<int, StepState> step)

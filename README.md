@@ -154,7 +154,10 @@ You need **[pyRevit](https://github.com/pyrevitlabs/pyRevit/releases)** installe
 
 ### Update
 
-Open **IronTools-Setup.exe** again and click **Update**, or in Revit click **pyRevit tab > Update**.
+IronTools updates itself: each time Revit starts or you click **pyRevit > Reload**, it checks GitHub in the background, downloads the new version and reloads once. Files left by an older version that are in the way are moved to `%APPDATA%\pyRevit\IronTools-Backups`. If you edited IronTools files yourself, it does not touch them and shows a note instead. Log: `%APPDATA%\pyRevit\IronTools\update.log`. To turn it off on one PC, create an empty file named `no-autoupdate` in `%APPDATA%\pyRevit\IronTools`.
+
+To update by hand: open **IronTools-Setup.exe** again and click **Update**, or in Revit click **pyRevit tab > Update**.
+If an older copy never updates, download the newest **IronTools-Setup.exe** once and click **Update**.
 Revit can stay open; click **pyRevit > Reload** afterwards.
 
 ### Remove
@@ -189,7 +192,7 @@ The first line installs, the second updates, the third removes.
 
 لو ظهرت رسالة **Windows protected your PC**: دوس **More info** وبعدين **Run anyway**.
 
-**للتحديث:** افتح الملف تاني ودوس **Update**، أو من جوه Revit: تاب pyRevit ← **Update**.
+**للتحديث:** الأداة بتحدّث نفسها: كل ما تفتح Revit أو تدوس **pyRevit ← Reload** بتشوف GitHub وتنزّل الجديد وتعمل Reload مرة لوحدها. لو عايز تحدّث بإيدك: افتح الملف تاني ودوس **Update**، أو من جوه Revit: تاب pyRevit ← **Update**. لو نسختك قديمة ومبتتحدّثش، نزّل آخر **IronTools-Setup.exe** مرة واحدة ودوس **Update**.
 
 **للإزالة:** افتح الملف ودوس **Remove**. الفولدر مش بيتمسح، بيتنقل لنسخة احتياطية.
 
