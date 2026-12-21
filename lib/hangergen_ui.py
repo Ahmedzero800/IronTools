@@ -333,7 +333,8 @@ def shift_clashes(doc, placer, ids, title, max_shift_mm=600):
     els = [el for el in [doc.GetElement(i) for i in ids] if el is not None]
     if not els:
         return 0, [], []
-    checker = hg.ClashChecker(doc, hg.compute_work_bbox(els, pad_xy=hg.mm(3000 + max_shift_mm)))
+    checker = hg.ClashChecker(doc, hg.compute_work_bbox(els, pad_xy=hg.mm(3000 + max_shift_mm)),
+                              tip_of=anchor_of(placer))
     owners = {}
     for el in els:
         data = hg.read_stamp(el) or {}
@@ -374,11 +375,26 @@ def shift_clashes(doc, placer, ids, title, max_shift_mm=600):
     return len(moved), [e for e, _ in stuck], notes
 
 
-def clash_details(doc, ids, title):
+def anchor_of(placer):
+    """tip_of for hg.ClashChecker: the end a support puts into the structure on purpose (the
+    40 mm embed) is no clash, as in Review Supports. `placer`: one Placer, or a function
+    support -> its Placer (or None) when the supports are of several families."""
+    if placer is None:
+        return None
+    get = placer if callable(placer) else (lambda inst: placer)
+
+    def tip_of(inst):
+        p = get(inst)
+        return hg.anchor_tip(inst, p.mount, p.pf) if p is not None else None
+    return tip_of
+
+
+def clash_details(doc, ids, title, placer=None):
     """Run the clash check on new / changed supports. Returns (clashing ids, note lines).
-    The clashes are logged silently; Review Supports checks them again live."""
+    The clashes are logged silently; Review Supports checks them again live.
+    `placer`: the supports' placer, so their anchor end in the structure is not a clash."""
     els = [el for el in [doc.GetElement(i) for i in ids] if el is not None]
-    checker = hg.ClashChecker(doc, hg.compute_work_bbox(els))
+    checker = hg.ClashChecker(doc, hg.compute_work_bbox(els), tip_of=anchor_of(placer))
     bad = []
     for el in els:
         eid = el.Id

@@ -426,7 +426,8 @@ def run_clash(tick=None):
                 el = doc.GetElement(uid)
                 if el is not None:
                     ignore.add(hg.id_int(el.Id))
-    checker = hg.ClashChecker(doc, zone, mep=use_mep, ignore_ids=ignore)
+    checker = hg.ClashChecker(doc, zone, mep=use_mep, ignore_ids=ignore,
+                              tip_of=hui.anchor_of(placer_for))
     t = DB.Transaction(doc, TITLE + " - clash")
     t.Start()
     doc.Regenerate()            # once, after all moves / adds

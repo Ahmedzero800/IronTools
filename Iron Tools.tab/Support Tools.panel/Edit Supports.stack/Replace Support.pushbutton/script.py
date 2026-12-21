@@ -133,10 +133,10 @@ if new_ids and values["clash"] == "shift":
     try:
         _, clashing, notes = hui.shift_clashes(doc, placer, new_ids, TITLE)
     except Exception as ex:
-        clashing, notes = hui.clash_details(doc, new_ids, TITLE)
+        clashing, notes = hui.clash_details(doc, new_ids, TITLE, placer)
         notes.append(u"Could not move supports off clashes: {}".format(ex))
 elif new_ids and check:
-    clashing, notes = hui.clash_details(doc, new_ids, TITLE)
+    clashing, notes = hui.clash_details(doc, new_ids, TITLE, placer)
 else:
     clashing, notes = [], []
 tgroup.Assimilate()         # replacing + moving off clashes = one Ctrl+Z

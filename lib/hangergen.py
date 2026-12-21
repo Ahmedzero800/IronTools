@@ -23,6 +23,7 @@ from Autodesk.Revit import DB
 from Autodesk.Revit.DB.ExtensibleStorage import (Schema, SchemaBuilder, Entity, AccessLevel)
 
 import embed
+import turncheck
 
 MM_PER_FT = 304.8
 
@@ -1669,6 +1670,33 @@ def geometry_top(inst):
     return geometry_extreme(inst, DB.XYZ.BasisZ)
 
 
+def geometry_points_between(inst, z_lo, z_hi):
+    """(x, y) of the real 3D solid edges of an instance (nested parts included) between the
+    heights z_lo and z_hi: each edge piece is cut to that band (a straight edge has only its two
+    end points, which may both lie outside it)."""
+    opt = DB.Options()
+    opt.DetailLevel = DB.ViewDetailLevel.Fine
+    opt.IncludeNonVisibleObjects = False
+    out = []
+
+    def walk(geo):
+        if geo is None:
+            return
+        for g in geo:
+            if isinstance(g, DB.GeometryInstance):
+                walk(g.GetInstanceGeometry())
+            elif isinstance(g, DB.Solid) and g.Volume > 1e-9:
+                for edge in g.Edges:
+                    pts = [(p.X, p.Y, p.Z) for p in edge.Tessellate()]
+                    out.extend(turncheck.clip_to_band(pts, z_lo, z_hi))
+    try:
+        for el in with_parts(inst):
+            walk(el.get_Geometry(opt))
+    except Exception:
+        return []
+    return out
+
+
 def _wrap(angle):
     while angle > math.pi:
         angle -= 2 * math.pi
@@ -1706,6 +1734,13 @@ class Placer(object):
         self.no_structure = 0
         self.bad_params = set()
         self._over = {}             # cache_key -> over (in feet)
+        # clamp turn check: until one support shows whether the clamp sits across its pipe,
+        # each new / adjusted support is measured. If the family is drawn with its clamp on the
+        # other axis, the turn is flipped for this run and the supports already done are turned.
+        self.pf = dict(profile)     # the turn may change for this run: never touch the saved one
+        self._turn_known = not self._turn_checkable()
+        self._turn_unsure = []      # supports placed before the turn was known
+        self.turn_fixed = 0         # supports turned 90 degrees so their pipe is inside the clamp
         # Pre-load persistent reach_cache (in mm -> feet)
         rc = (store or {}).get("reach_cache") if isinstance(store, dict) else None
         if isinstance(rc, dict):
@@ -1981,6 +2016,61 @@ class Placer(object):
         if not _set_len(inst, name, s["final_reach"]):
             self.bad_params.add(name)
 
+    # ---------------- clamp turn check ----------------
+    def _turn_checkable(self):
+        """Only a single round pipe in a clamp centred on the family origin, hung from the
+        ceiling or standing on the floor, can be measured and turned in place."""
+        return (self.mount in ("ceiling", "floor") and profile_kind(self.pf) == "pipe"
+                and not self._rect_profile() and self.symmetric())
+
+    def _turn_90(self, inst):
+        pt = inst.Location.Point
+        axis = DB.Line.CreateBound(DB.XYZ(pt.X, pt.Y, 0), DB.XYZ(pt.X, pt.Y, 1))
+        DB.ElementTransformUtils.RotateElement(self.doc, inst.Id, axis, math.pi / 2)
+
+    def _check_turn(self, inst, pipe, dist, partners):
+        """Measure the clamp of `inst` around its pipe until one support tells whether the
+        family's turn is right. When it is not, flip the turn for the rest of this run and turn
+        this support and the ones placed before it by 90 degrees."""
+        if self._turn_known or partners:
+            return
+        line = pipe_line(pipe)
+        u = _flat(line.Direction) if line is not None else None
+        if u is None:
+            return
+        c = line.GetEndPoint(0) + line.Direction * dist
+        r = outer_diameter(pipe) / 2.0 + (insulation(pipe) if self.around_ins else 0.0)
+        try:
+            self.doc.Regenerate()
+            # a band just above the pipe centre: the two sides of a ring or clevis are there,
+            # the rod is higher and a pipe shield (lower half) is lower
+            pts = geometry_points_between(inst, c.Z + r * 0.15, c.Z + r * 0.75)
+        except Exception:
+            return
+        along, across = turncheck.spans(pts, c.X, c.Y, u.X, u.Y)
+        if along is None or max(along, across) < r:      # no clamp found around the pipe
+            self._turn_unsure.append(inst.Id)
+            return
+        found = turncheck.verdict(along, across)
+        if found is None:
+            self._turn_unsure.append(inst.Id)
+            return
+        self._turn_known = True
+        if found == "ok":
+            self._turn_unsure = []
+            return
+        self.pf["rotate"] = turncheck.flipped(self.pf.get("rotate", 0))
+        for el_id in self._turn_unsure + [inst.Id]:
+            el = self.doc.GetElement(el_id)
+            if el is None:
+                continue
+            try:
+                self._turn_90(el)
+                self.turn_fixed += 1
+            except Exception:
+                pass
+        self._turn_unsure = []
+
     def _turn_to(self, inst, s, exact):
         o = s["origin"]
         hand = inst.HandOrientation
@@ -2018,6 +2108,7 @@ class Placer(object):
         except Exception:
             pass
         self._apply(inst, s)
+        self._check_turn(inst, pipe, dist, partners)
         stamp(inst, pipe, dist, pipe_center_z(pipe, dist), partners, path=path,
               embed_mm=self._embed_mm())
         return inst
@@ -2047,6 +2138,9 @@ class Placer(object):
         exact = not self.symmetric()
         turned = self._turn_to(inst, s, exact)
         self._apply(inst, s)
+        fixed_before = self.turn_fixed
+        self._check_turn(inst, pipe, dist, partners)
+        turned = turned or self.turn_fixed > fixed_before
         stamp(inst, pipe, dist, pipe_center_z(pipe, dist), partners, embed_mm=self._embed_mm())
         # compare with what was written: Revit may still read back old values until it regenerates
         want = dict((n, v) for n, v in s["values"] if n and n not in self.bad_params)
@@ -2666,13 +2760,85 @@ MEP_CATS = [DB.BuiltInCategory.OST_DuctCurves, DB.BuiltInCategory.OST_DuctFittin
             DB.BuiltInCategory.OST_PipeFitting, DB.BuiltInCategory.OST_FlexPipeCurves]
 
 
+def anchor_tip(inst, mount, pf=None):
+    """(direction, depth) of the support end that goes into the structure on purpose (the
+    anchor embed written in its stamp), or None. Supports placed before the embed have none."""
+    embed_mm = (read_stamp(inst) or {}).get("embed") or 0
+    if embed_mm <= 0:
+        return None
+    if mount == "ceiling" or (mount == "riser" and (pf or {}).get("riser_hang")):
+        dirv = DB.XYZ.BasisZ
+    elif mount == "floor":
+        dirv = DB.XYZ.BasisZ.Negate()
+    else:                           # wall: family Y, toward the wall (right when mirrored too)
+        y = inst.GetTransform().BasisY
+        dirv = DB.XYZ(y.X, y.Y, 0).Normalize()
+    return dirv, mm(embed_mm + 1.0)
+
+
+def _proj_max(solid, dirv):
+    """Largest point . dirv over the corners of a solid's box (None when it has no box)."""
+    try:
+        sb = solid.GetBoundingBox()
+        tf = sb.Transform
+        lo, hi = sb.Min, sb.Max
+        return max(tf.OfPoint(DB.XYZ(x, y, z)).DotProduct(dirv)
+                   for x in (lo.X, hi.X) for y in (lo.Y, hi.Y) for z in (lo.Z, hi.Z))
+    except Exception:
+        return None
+
+
+def _proj_min(solid, dirv):
+    try:
+        sb = solid.GetBoundingBox()
+        tf = sb.Transform
+        lo, hi = sb.Min, sb.Max
+        return min(tf.OfPoint(DB.XYZ(x, y, z)).DotProduct(dirv)
+                   for x in (lo.X, hi.X) for y in (lo.Y, hi.Y) for z in (lo.Z, hi.Z))
+    except Exception:
+        return None
+
+
+def without_anchor(solids, tip):
+    """The solids with the anchor end (the last `depth` along `direction`) cut off, as Review
+    Supports tests them: that end sits in the slab / beam / wall on purpose and is no clash.
+    Returns (solids, sure); sure is False when a solid could not be cut (then it stays whole)."""
+    if not tip or not solids:
+        return solids, True
+    dirv, depth = tip
+    tops = [v for v in (_proj_max(s, dirv) for s in solids) if v is not None]
+    if not tops:
+        return solids, False
+    cut = max(tops) - depth
+    plane = DB.Plane.CreateByNormalAndOrigin(dirv.Negate(), dirv.Multiply(cut))
+    out, sure = [], True
+    for s in solids:
+        lo, hi = _proj_min(s, dirv), _proj_max(s, dirv)
+        if lo is not None and lo >= cut:
+            continue                # all of it inside the anchor end
+        if hi is not None and hi <= cut:
+            out.append(s)
+            continue
+        try:
+            part = DB.BooleanOperationsUtils.CutWithHalfSpace(s, plane)
+            if part is not None and part.Volume > 1e-9:
+                out.append(part)
+        except Exception:
+            out.append(s)           # could not cut: test it whole
+            sure = False
+    return out, sure
+
+
 class ClashChecker(object):
     """Clash of a support with the structure (and, with `mep=True`, ducts / trays / conduits /
     other pipes). `ignore_ids` (int ids, host model only) are never reported: the pipes of the
-    support's own path and its trapeze partners."""
+    support's own path and its trapeze partners. `tip_of(inst)` -> anchor_tip(...) or None:
+    the anchor end that goes into the structure on purpose is left out of the test, as in
+    Review Supports."""
 
-    def __init__(self, doc, bbox=None, mep=False, ignore_ids=()):
+    def __init__(self, doc, bbox=None, mep=False, ignore_ids=(), tip_of=None):
         self.doc = doc
+        self.tip_of = tip_of
         cats = CLASH_CATS + MEP_CATS if mep else CLASH_CATS
         self.flt = DB.ElementMulticategoryFilter(List[DB.BuiltInCategory](cats))
         self.bbox = bbox
@@ -2774,6 +2940,17 @@ class ClashChecker(object):
                     ss = _solids(inst)
                     if not ss:
                         return [], False
+                    tip = None
+                    if self.tip_of is not None:
+                        try:
+                            tip = self.tip_of(inst)
+                        except Exception:
+                            tip = None
+                    if tip:
+                        ss, cut_ok = without_anchor(ss, tip)
+                        sure = sure and cut_ok
+                        if not ss:
+                            return [], sure
                 cand_list = List[DB.ElementId](cands)
                 for s in ss:
                     local = s if inv is None else DB.SolidUtils.CreateTransformed(s, inv)

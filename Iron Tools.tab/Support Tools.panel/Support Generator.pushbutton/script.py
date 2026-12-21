@@ -253,10 +253,10 @@ if created and values["clash"] == "shift":
         moved, clashing, notes = hui.shift_clashes(doc, placer, created, TITLE,
                                                    max_shift_mm=max(values["shift"], 0))
     except Exception as ex:
-        clashing, notes = hui.clash_details(doc, created, TITLE)
+        clashing, notes = hui.clash_details(doc, created, TITLE, placer)
         notes.append(u"Could not move supports off clashes: {}".format(ex))
 elif created and check:
-    clashing, notes = hui.clash_details(doc, created, TITLE)
+    clashing, notes = hui.clash_details(doc, created, TITLE, placer)
 else:
     clashing, notes = [], []
 tgroup.Assimilate()         # placing + moving off clashes = one Ctrl+Z
@@ -278,6 +278,9 @@ if vertical:
         else u"vertical runs need a riser support"))
 if short:
     details.append(u"{} very short {}(s) skipped.".format(short, what))
+if placer.turn_fixed:
+    details.append(u"{} support(s) turned 90° so the pipe goes through the clamp (the family's clamp "
+                   u"is drawn on the other axis).".format(placer.turn_fixed))
 if placer.bad_params:
     details.append(u"Could not set: {}. Check the family settings.".format(
         u", ".join(sorted(placer.bad_params))))

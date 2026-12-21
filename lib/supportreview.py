@@ -308,19 +308,12 @@ class Scanner(object):
     def _tip(self, h, st):
         """(direction, depth) of the end that went into the structure on purpose, or None.
         From the support's own stamp, so supports placed before the embed keep a full test."""
-        embed_mm = st.get("embed") or 0
-        if embed_mm <= 0:
+        if (st.get("embed") or 0) <= 0:
             return None
         placer = self._placer(h.Symbol.Family)
-        mount = placer.mount if placer else "ceiling"
-        if mount == "ceiling" or (mount == "riser" and placer.pf.get("riser_hang")):
-            dirv = DB.XYZ.BasisZ
-        elif mount == "floor":
-            dirv = DB.XYZ.BasisZ.Negate()
-        else:                       # wall: family Y, toward the wall (right when mirrored too)
-            y = h.GetTransform().BasisY
-            dirv = DB.XYZ(y.X, y.Y, 0).Normalize()
-        return dirv, hg.mm(embed_mm + 1.0)
+        if placer is None:
+            return hg.anchor_tip(h, "ceiling")
+        return hg.anchor_tip(h, placer.mount, placer.pf)
 
     def _ignore(self, h, st, pipes):
         """Never a clash of this support: every tool support, its pipe(s), the pipes of its run

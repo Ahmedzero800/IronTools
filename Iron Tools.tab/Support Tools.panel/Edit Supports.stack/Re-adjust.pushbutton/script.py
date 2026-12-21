@@ -136,7 +136,8 @@ for p in real:
 
 details = []
 check = values["clash"] == "check"
-clashing, notes = hui.clash_details(doc, done_ids, TITLE) if done_ids and check else ([], [])
+clashing, notes = hui.clash_details(doc, done_ids, TITLE,
+                                   lambda h: placers.get(h.Symbol.Family.Name)) if done_ids and check else ([], [])
 details += notes
 if lost:
     for reason in sorted(set(r for _, r in lost)):
@@ -149,6 +150,9 @@ if no_structure:
 if no_profile:
     details.append(u"{} support(s) use a family the tool cannot drive. Add it in Support Generator."
                    .format(len(no_profile)))
+turn_fixed = sum(p.turn_fixed for p in real)
+if turn_fixed:
+    details.append(u"{} support(s) turned 90° so the pipe goes through the clamp.".format(turn_fixed))
 if bad:
     details.append(u"Could not set: {}.".format(u", ".join(sorted(bad))))
 if problems:
