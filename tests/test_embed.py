@@ -35,6 +35,11 @@ class EmbedTest(unittest.TestCase):
         self.assertEqual(embed.gap(0.0, 1.0), 1.0)
         self.assertEqual(embed.gap(0.13, 1.0), 0.0)
 
+    def test_too_close(self):
+        self.assertEqual(embed.too_close(131.2, 130.2, 0.5), 0.0)       # 1 mm gap to the wall
+        self.assertEqual(embed.too_close(68.5, 68.6, 0.5), 0.0)
+        self.assertAlmostEqual(embed.too_close(59.8, 68.5, 0.5), 8.7)
+
     def test_cut_level(self):
         self.assertAlmostEqual(embed.cut_level(10.0, 0.4, 0.01), 9.59)
 

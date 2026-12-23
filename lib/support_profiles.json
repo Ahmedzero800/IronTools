@@ -446,6 +446,23 @@
       "type": ""
     },
     {
+      "family": "Riser Support",
+      "kind": "pipe",
+      "label": "Riser U-bolt",
+      "mount": "riser",
+      "origin": "center",
+      "p_center": "",
+      "p_end": "WallY",
+      "p_ins": "",
+      "p_reach": "CenterToWall",
+      "p_size": "Diameter",
+      "p_top": "",
+      "rotate": 0,
+      "size_is": "diameter",
+      "top_extra_mm": 0.0,
+      "type": ""
+    },
+    {
       "family": "SUP_PIPE_CLG-V_RiserHanger",
       "label": "Riser hanger",
       "mount": "riser",

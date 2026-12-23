@@ -26,3 +26,10 @@ def gap(extra, clearance):
 def cut_level(end, extra, tol):
     """Level (along the mount direction) past which a part is inside the structure on purpose."""
     return end - extra - tol
+
+
+def too_close(reach, end, tol):
+    """How far a support goes past the structure because it cannot get shorter (0.0 = it fits).
+    reach: distance to the structure; end: how far the support really reaches."""
+    over = end - reach
+    return over if over > tol else 0.0

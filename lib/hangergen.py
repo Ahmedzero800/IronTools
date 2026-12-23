@@ -64,6 +64,9 @@ def id_int(eid):
 #   kind         : "pipe" (default), "duct" or "tray" - what the support carries
 #   mount        : "ceiling", "floor", "wall" or "riser" (vertical pipe)
 #   p_reach      : parameter = rod / post / arm length to the structure (measured and calibrated)
+#   p_end        : parameter (may be a formula) = how far the support really reaches when p_reach is
+#                  exactly the distance to the structure: no calibration, and a run closer than
+#                  the family can go is reported
 #   p_width      : parameter that takes the width of a rectangular duct / tray (or of a trapeze
 #                  group); p_height the height. width_add_mm / height_add_mm are added to them.
 #   size_add_mm  : added to the size that goes into p_size (e.g. a trapeze wider than the pipe)
@@ -1989,6 +1992,8 @@ class Placer(object):
         name = self._reach_param()
         if not name:
             return
+        if self._set_exact_reach(inst, s, name):
+            return
         ckey = self._reach_cache_key(inst, s.get("size_key") or s["size"])
         over = self._over.get(ckey)
         if over is None:
@@ -2015,6 +2020,30 @@ class Placer(object):
         s["final_reach"] = s["reach"] - over - embed.gap(self._reach_extra(), TOP_CLEARANCE)
         if not _set_len(inst, name, s["final_reach"]):
             self.bad_params.add(name)
+
+    def _set_exact_reach(self, inst, s, name):
+        """Profiles with `p_end`: p_reach is the distance to the structure itself, so nothing is
+        measured or cached. When the family cannot get that short (the run is too close), the
+        support is kept and listed in `problems`. Returns False when the profile / family has no
+        such parameter."""
+        end_name = self.pf.get("p_end")
+        end = inst.LookupParameter(end_name) if end_name else None
+        if end is None:
+            return False
+        s["final_reach"] = s["reach"] - embed.gap(self._reach_extra(), TOP_CLEARANCE)
+        # an earlier try of the same support (moved off a clash) no longer counts
+        self.problems = [x for x in self.problems if x[0] != inst.Id]
+        if not _set_len(inst, name, s["final_reach"]):
+            self.bad_params.add(name)
+            return True
+        self.doc.Regenerate()
+        short = embed.too_close(s["reach"], end.AsDouble(), mm(0.5))
+        if short:
+            self.problems.append((inst.Id, u"placed, but it goes {:.0f} mm into the wall: the pipe "
+                                           u"centre is {:.0f} mm from the wall and this support "
+                                           u"needs {:.0f} mm".format(
+                                               to_mm(short), to_mm(s["reach"]), to_mm(end.AsDouble()))))
+        return True
 
     # ---------------- clamp turn check ----------------
     def _turn_checkable(self):
